@@ -252,17 +252,16 @@ export class LaunchpadService {
         : statuses.every(s => s.verified) ? 60_000 : 60_000 * 2 ** (this.stockFailures - 1);
       this.stocksCache = { at: Date.now(), ttl, value: statuses };
       return statuses;
-    })();
-    try {
-      return await this.stocksPromise;
-    } catch(error) {
+    })().catch(error => {
+      // Resolve the shared promise with the same fallback for every waiting caller.
       this.stockFailures=Math.min((this.stockFailures??0)+1,5);
       const value=this.assets.map(stock=>({...stock,verified:false,blockNumber:"unavailable",totalSupply:null,multiplierWad:null,error:`Asset verification is temporarily unavailable. ${redact(error,this.runtime.environment)}`}));
       this.stocksCache={at:Date.now(),ttl:60_000*2**(this.stockFailures-1),value};
       return value;
-    } finally {
+    }).finally(() => {
       this.stocksPromise = undefined;
-    }
+    });
+    return this.stocksPromise;
   }
   private async guardIdentity(address: Address, requiredVersion?: "vesting") {
     const chainId = deploymentChain(this.runtime.config), key = `${chainId}:${address.toLowerCase()}:${requiredVersion ?? "any"}`;
@@ -932,6 +931,16 @@ export class LaunchpadService {
           throw new Error("The receipt block was reorganized. Wait for confirmation again.");
       }));
   }
+  /** Inconsistent node answers cannot authorize removing or finalizing a launch. */
+  private async creationBlock(height: bigint, head: bigint, finalized: { number: bigint | null; hash: Hex | null } | null) {
+    if (height > head) throw new Error("The creation block is not available yet.");
+    const current = await this.client.getBlock({ blockNumber: height });
+    if (!current.hash || !/^0x[0-9a-f]{64}$/i.test(current.hash) ||
+      (finalized?.number != null && (finalized.number > head || !finalized.hash || !/^0x[0-9a-f]{64}$/i.test(finalized.hash) ||
+        (height === finalized.number && finalized.hash.toLowerCase() !== current.hash.toLowerCase()))))
+      throw new Error("The earlier registration has not been proven orphaned.");
+    return current.hash.toLowerCase();
+  }
   private async registerOnce(hash: Hex, recoveryPlan?: LaunchPlan): Promise<TokenRecord> {
     // Receipt verification does not sign or broadcast. Keep it available when
     // signing is disabled so transactions already sent can finish registering.
@@ -1067,6 +1076,7 @@ export class LaunchpadService {
       poolId: plan.poolId,
       transactionHash: hash,
       blockNumber: String(receipt.blockNumber),
+      blockHash: receipt.blockHash,
       createdAt: Number(block.timestamp) * 1000,
       mode: this.runtime.config.mode,
       deploymentChainId: deploymentChain(this.runtime.config),
@@ -1092,12 +1102,43 @@ export class LaunchpadService {
       await (attestation ? this.store.savePlan(recovered) : this.store.savePlanIfAbsent(recovered));
       await this.store.protectPlan(plan.id); await this.store.trackLaunch(hash, plan.id);
     }
+    // A replacement may arrive before the next reconciliation pass. An
+    // address conflict alone is never sufficient evidence of a reorg.
+    const previous = await this.store.token(token.address);
+    const oldHash = previous?.transactionHash;
+    const anchor = oldHash ? await this.store.launchAnchor(oldHash) : null;
+    if (previous && (oldHash?.toLowerCase() !== hash || previous.blockNumber !== token.blockNumber ||
+      (anchor?.blockHash && anchor.blockHash !== receipt.blockHash))) {
+      if (!ownsPlan || !oldHash || !anchor || anchor.status !== "confirmed" || anchor.finalized || !anchor.blockHash || anchor.planId !== plan.id ||
+        (previous.blockHash && previous.blockHash !== anchor.blockHash) ||
+        !previous.blockNumber || !previous.creator || !sameAddress(previous.creator, plan.creator) || previous.poolId !== plan.poolId)
+        throw new Error("This token address belongs to another registration.");
+      // Both reads must describe the same incarnation of this tx. The
+      // transaction below also checks the anchor in case it changes later.
+      const checked = await this.store.tokenByTxHash(oldHash);
+      if (checked?.blockNumber !== previous.blockNumber || checked.blockHash !== previous.blockHash)
+        throw new Error("The launch catalog changed during registration. Retry confirmation.");
+      const height = BigInt(previous.blockNumber);
+      // Re-read after examining the incumbent, even at the same height.
+      const finalized = await this.client.getBlock({ blockTag: "finalized" }).catch(() => null);
+      const current = await this.creationBlock(height, head, finalized);
+      if (current === anchor.blockHash.toLowerCase() ||
+        (height === receipt.blockNumber ? current : await this.creationBlock(receipt.blockNumber, head, finalized)) !== receipt.blockHash.toLowerCase())
+        throw new Error("The earlier registration has not been proven orphaned.");
+      await this.store.launchStatus(oldHash, "pending", anchor.blockHash);
+      this.invalidateTokens();
+    }
     // A token is written once, and its provenance may only improve: a launch
     // first registered from an unattested backup becomes verified once an
     // attested backup or a retained key proves its opening valuation, in
     // whichever order concurrent registrations land.
     let record = token;
-    const save = async () => { await this.store.saveToken(record); await this.store.upgradeTokenProvenance(record); };
+    const save = async () => {
+      // The catalog and its receipt anchor must survive or roll back together.
+      if (ownsPlan) await this.store.launchStatus(hash, "confirmed", receipt.blockHash, { planId: plan.id, token: record });
+      else await this.store.saveToken(record);
+      await this.store.upgradeTokenProvenance(record);
+    };
     if (!draft.nft) await save();
     else {
       const nft = draft.nft, fee = isMuse(nft) ? undefined : draft.launchFee;
@@ -1123,12 +1164,16 @@ export class LaunchpadService {
           }
         }
       });
-      // The launch is decided, verified or rejected: its claims are freed. Registration never reads claims.
-      if (ownsPlan) await this.releaseNftClaims(plan.id);
     }
     this.invalidateTokens();
-    await this.store.launchStatus(hash, "confirmed", receipt.blockHash);
-    return await this.store.tokenByTxHash(hash) ?? record;
+    // saveToken is insert-if-absent. A concurrent writer can win the
+    // address, so return only a record that was actually persisted.
+    const saved = await this.store.tokenByTxHash(hash);
+    if (!saved || saved.transactionHash?.toLowerCase() !== hash || !sameAddress(saved.address, token.address) ||
+      saved.blockNumber !== token.blockNumber || (saved.blockHash && saved.blockHash !== receipt.blockHash))
+      throw new Error("The launch catalog changed during registration. Retry confirmation.");
+    if (ownsPlan && draft.nft) await this.releaseNftClaims(plan.id);
+    return saved;
   }
   /** An NFT coin's status and the launch fee it consumed, decided once at registration. The caller holds the NFT's and the payment's locks
    * until the record is written. Register never blocks on the status rules; it fails retryably only while an RPC outage, or a fee payment
@@ -1194,21 +1239,17 @@ export class LaunchpadService {
           const token = await this.store.tokenByTxHash(row.hash);
           if (token?.blockNumber && row.blockHash) {
             const head = await this.client.getBlockNumber({ cacheTime: 0 });
-            const canonical =
-              head >= BigInt(token.blockNumber)
-                ? await this.client.getBlock({
-                    blockNumber: BigInt(token.blockNumber),
-                  })
-                : null;
-            if (!canonical || canonical.hash !== row.blockHash) {
-              await this.store.removeToken(row.hash);
+            if (token.blockHash && token.blockHash !== row.blockHash)
+              throw new Error("The launch catalog changed during reconciliation.");
+            const canonical = await this.creationBlock(BigInt(token.blockNumber), head, finalized);
+            if (canonical !== row.blockHash.toLowerCase()) {
+              await this.store.launchStatus(row.hash, "pending", row.blockHash);
               this.invalidateTokens();
-              await this.store.launchStatus(row.hash, "pending");
             } else if (row.status === "confirmed") {
               // Only a node-reported finalized block leaves the hot queue.
               // Older receipts are rechecked less often if finality is unavailable.
               if (finalized?.number !== null && finalized?.number !== undefined && BigInt(token.blockNumber) <= finalized.number)
-                await this.store.finalizeLaunch(row.hash);
+                await this.store.finalizeLaunch(row.hash, row.blockHash);
               else if (!finalized && Date.now() - token.createdAt >= 86_400_000)
                 await this.store.deferLaunch(row.hash, Date.now() + 3_600_000);
               else await this.store.deferLaunch(row.hash, Date.now() + 60_000);
@@ -1224,9 +1265,8 @@ export class LaunchpadService {
             if (head < receipt.blockNumber + 1n) continue;
             const canonical = await this.client.getBlock({ blockNumber: receipt.blockNumber });
             if (canonical.hash !== receipt.blockHash) continue;
-            await this.store.removeToken(row.hash);
-            this.invalidateTokens();
             await this.store.launchStatus(row.hash, "failed");
+            this.invalidateTokens();
             // The creation reverted in a canonical, confirmed block: it launched nothing, so its NFT and fee are free again.
             const failed = await Promise.resolve().then(() => this.store.getPlan(row.planId)).catch(() => null);
             if (failed?.draft.nft && sameAddress(failed.creator, sender)) await this.releaseNftClaims(failed.id);
@@ -1351,6 +1391,7 @@ export class LaunchpadService {
     if (token.nft && !(await this.nftModeEnabled()))
       throw new ProfileError("PROFILE_UNAVAILABLE", "NFT profile editing is unavailable while NFT mode is unavailable on this network.", 409);
     const key = token.address.toLowerCase();
+    const startedAt = this.profileSaves.get(key) ?? 0;
     let profile: TokenProfile;
     try {
       profile = await saveTokenProfile(token, body, {
@@ -1378,10 +1419,15 @@ export class LaunchpadService {
       }
       throw error;
     }
-    // Saves can finish out of order: only the newest signature this runtime has seen goes in the cache.
+    // A concurrent save may have committed and lost its reply. Only trust a newer
+    // cached signature or a non-overlapping write. Otherwise reload from the store.
     const cached = this.profileCache.get(key)?.value;
-    this.profileSaves.set(key, (this.profileSaves.get(key) ?? 0) + 1);
-    if (!cached || cached.issuedAt < profile.issuedAt) this.profileCache.set(key, { at: Date.now(), value: profile });
+    const completed = this.profileSaves.get(key) ?? 0;
+    this.profileSaves.set(key, completed + 1);
+    if (!cached || cached.issuedAt < profile.issuedAt) {
+      if (startedAt === completed) this.profileCache.set(key, { at: Date.now(), value: profile });
+      else this.profileCache.delete(key);
+    }
     return profile;
   }
   /** One Muse profile read per NFT at a time: simultaneous page views share it. */

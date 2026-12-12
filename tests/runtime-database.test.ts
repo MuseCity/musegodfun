@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 
@@ -15,8 +15,16 @@ test("runtime migration enforces service-only control, shared quotas and compati
     container=execFileSync("docker",["run","--detach","--rm","--network","none","--tmpfs","/var/lib/postgresql/data","--env","POSTGRES_HOST_AUTH_METHOD=trust",postgresImage,"-c","listen_addresses="],{encoding:"utf8"}).trim();
     execFileSync("docker",["exec",container,"sh","-c","for i in $(seq 1 100); do test \"$(cat /proc/1/comm)\" = postgres && pg_isready -U postgres >/dev/null && exit 0; sleep 0.1; done; exit 1"],{stdio:"pipe"});
     sql("CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role BYPASSRLS;");
-    for(const migration of ["20261005000537_musegod_store.sql","20261007094402_runtime_safety_controls.sql","20261014120000_nft_single_use_indexes.sql"])
+    for(const migration of readdirSync("supabase/migrations").filter(file=>file.endsWith(".sql")).sort())
       sql(readFileSync(`supabase/migrations/${migration}`,"utf8"));
+    sql(`DO $$ BEGIN
+      IF to_regprocedure('public.musegod_commit_vault_ledger(text,jsonb)') IS NOT NULL
+         OR to_regprocedure('public.musegod_commit_custody_ledger(text,jsonb)') IS NOT NULL
+         OR to_regclass('public.musegod_vault_ledger_events') IS NOT NULL
+         OR to_regclass('public.musegod_custody_ledger_events') IS NOT NULL
+         THEN RAISE EXCEPTION 'retired ledger still installed'; END IF;
+    END $$;`);
+    sql(readFileSync("tests/fixtures/launch-reorg.sql","utf8"));
     sql(`SET ROLE service_role;
       DO $$ BEGIN IF NOT (SELECT paused FROM public.musegod_runtime_controls WHERE scope='robinhood') THEN RAISE EXCEPTION 'default must pause'; END IF; END $$;
       SELECT public.musegod_update_runtime_control('robinhood',false,'local fixture',0);

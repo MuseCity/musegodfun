@@ -463,12 +463,13 @@ test("a definite fee mismatch is rejected: fee at once, even for a coin under 10
     assert.equal(record.launchFee, undefined, why);
   }
   // ETH: a quote MAC the platform never signed, and a transfer that carries calldata.
+  // The preceding cases already registered transaction hashes 3 through 8.
   const key = "q".repeat(32), wei = "5000000000000000", expiresAt = Math.floor(Date.now() / 1000) + 30;
   const eth = (mac: Hex) => ({ asset: "native" as const, txHash: paid, wei, expiresAt, mac });
   const ethCases: [string, Hex, Chain["feeTx"]][] = [["invalid MAC", launchFeeQuoteMac("x".repeat(32), 4663, creator, wei, expiresAt), { to: treasury, value: BigInt(wei) }],
     ["non-plain transfer", launchFeeQuoteMac(key, 4663, creator, wei, expiresAt), { to: treasury, value: BigInt(wei), input: "0xdeadbeef" }]];
   for (const [index, [why, mac, feeTx]] of ethCases.entries()) {
-    const launch = coin(8 + index, { nft: { ...plainNft, tokenId: String(28 + index) }, quoteAddress: weth.address, launchFee: eth(mac) });
+    const launch = coin(1 + index, { nft: { ...plainNft, tokenId: String(28 + index) }, quoteAddress: weth.address, launchFee: eth(mac) });
     store.savePlan(launch.plan);
     const record = await registrar(store, [launch], { payments: [paid], feeTx, quoteKey: key, receiptAge: 30n }).service.register(launch.hash);
     assert.deepEqual(record.nftVerification, { status: "rejected", reason: "fee" }, why);
@@ -1032,9 +1033,12 @@ test("a pending fee transaction counts as unconfirmed only in a payment's shape,
 // ---- the database's guards: another process writes after this registration's checks -------------------------------------------
 /** Runs `write` (another process: `nft:reverify`, or a second server) once, just before this registration's first token write. */
 function writeFirst(store: Store, write: (saveToken: (token: TokenRecord) => void) => void) {
-  const saveToken = store.saveToken.bind(store);
+  const register = store.launchStatus.bind(store);
   let written = false;
-  store.saveToken = (token) => { if (!written) { written = true; write(saveToken); } saveToken(token); };
+  store.launchStatus = (hash, ...transition) => {
+    if (!written) { written = true; write(store.saveToken.bind(store)); }
+    register(hash, ...transition);
+  };
 }
 
 test("a coin the CLI verifies after registration's one-coin check makes the registration rejected: already_launched, never a 500", withStore(async (store) => {
@@ -1120,9 +1124,21 @@ test("SQLite: a provenance upgrade never reverts a status the CLI settled meanwh
   assert.deepEqual(store.token(open.address)?.nftVerification, { status: "rejected", reason: "already_launched" });
 }));
 
+test("late provenance and NFT writes cannot overwrite a re-mined launch with the same tx hash", withStore(async store => {
+  const current = nftCoin(3, { blockHash, openingValuationUnverified: true, nftVerification: { status: "unverified", reason: "rpc" } });
+  store.saveToken(current);
+  for (const blockNumber of ["10", "9"]) {
+    const old = { ...current, blockHash: `0x${"cc".repeat(32)}` as Hex, blockNumber, createdAt: 1 };
+    store.updateNftVerification({ ...old, nftVerification: { status: "verified", block: blockNumber } });
+    const { openingValuationUnverified: _, ...proven } = old;
+    store.upgradeTokenProvenance(proven);
+    assert.deepEqual(store.token(current.address), current);
+  }
+}));
+
 test("Supabase: a provenance upgrade is a compare-and-swap on the NFT fields it read, re-read and retried a bounded number of times", async () => {
   const store = new SupabaseStore("https://fixture.supabase.co", "test-server-key", "verify-nft");
-  const unproven = nftCoin(3, { nft: { ...plainNft, tokenId: "86" }, quoteAddress: weth.address, openingValuationUnverified: true,
+  const unproven = nftCoin(3, { blockHash, nft: { ...plainNft, tokenId: "86" }, quoteAddress: weth.address, openingValuationUnverified: true,
     nftVerification: { status: "unverified", reason: "fee_unconfirmed", feeClaim: stableClaim } });
   const settled = { ...unproven, launchFee: stableClaim, nftVerification: { status: "verified" as const, block: "10" } };
   const { openingValuationUnverified: _, ...proven } = unproven;
@@ -1141,7 +1157,7 @@ test("Supabase: a provenance upgrade is a compare-and-swap on the NFT fields it 
   assert.equal(writes.length, 2, "the write that matched nothing is retried after a fresh read");
   assert.equal(calls.filter((call) => call.method === "GET").length, 2);
   const row = ["musegod_tokens?scope=eq.verify-nft", `address=eq.${unproven.address.toLowerCase()}`, `tx_hash=eq.${unproven.transactionHash!.toLowerCase()}`,
-    "payload->>openingValuationUnverified=eq.true"];
+    "payload->>openingValuationUnverified=eq.true", "payload->>blockNumber=eq.10", `payload->>blockHash=eq.${blockHash}`];
   for (const part of [...row, "payload->nftVerification->>status=eq.unverified", "payload->launchFee=is.null", `payload->nftVerification->feeClaim->>txHash=eq.${paidFee}`])
     assert(writes[0].path.includes(part), `first write: missing ${part} in ${writes[0].path}`);
   for (const part of [...row, "payload->nftVerification->>status=eq.verified", `payload->launchFee->>txHash=eq.${paidFee}`, "payload->nftVerification->feeClaim=is.null"])
@@ -1188,11 +1204,11 @@ test("the Supabase store issues the same compare-and-swap as two explicit filter
   const store = new SupabaseStore("https://fixture.supabase.co", "test-server-key", "verify-nft");
   const calls: { path: string; method: string; body: unknown }[] = [];
   store.request = async <T>(path: string, method = "GET", body?: unknown) => { calls.push({ path: decodeURIComponent(path), method, body }); return undefined as T; };
-  const record = nftCoin(3, { transactionHash: `0x${"AB".repeat(32)}`, nftVerification: { status: "verified", block: "10" } });
+  const record = nftCoin(3, { blockHash, transactionHash: `0x${"AB".repeat(32)}`, nftVerification: { status: "verified", block: "10" } });
   await store.updateNftVerification(record);
   assert.equal(calls.length, 2);
   const common = ["musegod_tokens?scope=eq.verify-nft", `address=eq.${record.address.toLowerCase()}`, `tx_hash=eq.0x${"ab".repeat(32)}`, "payload->nft=not.is.null",
-    "payload->>openingValuationUnverified=is.null"];
+    "payload->>openingValuationUnverified=is.null", "payload->>blockNumber=eq.10", `payload->>blockHash=eq.${blockHash}`];
   for (const [index, filter] of ["payload->nftVerification->>status=eq.unverified", "payload->nftVerification=is.null"].entries()) {
     for (const part of [...common, filter]) assert(calls[index].path.includes(part), `missing ${part} in ${calls[index].path}`);
     assert.equal(calls[index].method, "PATCH"); assert.deepEqual(calls[index].body, { payload: record });

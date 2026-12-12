@@ -7,11 +7,11 @@ import type { BuildInfo } from "../src/lib/build-info";
 import { assertBuildManifest, assertCandidateRuntimeBindings, assertFrozenBuild, assertLaunchRuntime, assertReleaseCheckout, publishCandidate, ReleaseFailure, requireSingleActiveVersion, rollbackPreservesSafety, runtimeVarsFromBindings, sha256, snapshotBuild, type ReleaseLifecycle } from "../scripts/release-policy";
 import { FEE_POLICY, ENGINE_FEE_POLICY, BASE_AUTOMATION_FEE_POLICY } from "../src/lib/fee-policy";
 import { CURVE_POLICY } from "../src/lib/launch-curve";
-import { checkRuntime, checkFunctionalSmoke, baseRollbackCompatible, supportsBaseRecovery, supportsBuybackSummary, baseAssetCountFromSource, nftModeRuntime, nftRollbackCompatible, rollbackBlockReason, supportsNftMode } from "../scripts/release";
+import { checkRuntime, checkFunctionalSmoke, baseRollbackCompatible, supportsBaseRecovery, nftModeRuntime, nftRollbackCompatible, rollbackBlockReason, supportsNftMode } from "../scripts/release";
 import { NFT_VAULT_MANIFEST, type NftVaultManifest } from "../src/lib/nft-mode";
 import { BASE_COLLECTOR_MANIFEST, BASE_SPLITS_FACTORY, BASE_SPLITS_FACTORY_HASH, BASE_SPLITS_IMPLEMENTATION, BASE_SPLITS_IMPLEMENTATION_HASH, BASE_SPLITS_PROXY_HASH, type BaseCollectorManifest } from "../server/base-collector";
 import { BASE_NATIVE_DESTINATION_POLICY } from "../src/lib/base-buyback";
-import { ADMITTED_BASE_ASSET_COUNT, STOCKS, type RuntimeConfig } from "../src/lib/config";
+import { ADMITTED_BASE_ASSET_COUNT, type RuntimeConfig } from "../src/lib/config";
 import { LaunchpadService } from "../server/service";
 
 const commit = "a".repeat(40), newerCommit = "b".repeat(40);
@@ -31,7 +31,6 @@ function lifecycle() {
     status: async (state, description) => { events.push(`status:${state}`); statuses.push({ state, description }); },
     activate: async version => { events.push(`activate:${version}`); active = version; },
     verify: async () => { events.push("verify"); },
-    verifyRollback: async () => { events.push("rollback-check"); },
   };
   return { flow, events, statuses, getActive: () => active, setActive: (value: string) => { active = value; } };
 }
@@ -52,7 +51,7 @@ test("rollback keeps previous runtime expectations and excludes secret bindings"
   assert.throws(() => runtimeVarsFromBindings([{ name: "CHAIN_MODE", type: "plain_text" }]), /Cannot inspect/);
 });
 
-test("publication verifies the curve and configured guard, while legacy rollback remains available", () => {
+test("publication always verifies the curve and configured guard", () => {
   const guard = "0x1111111111111111111111111111111111111111";
   assertLaunchRuntime({ curvePolicy: CURVE_POLICY, launchGuard: guard }, { LAUNCH_GUARD_ADDRESS: guard });
   assertLaunchRuntime({ curvePolicy: CURVE_POLICY, launchGuard: null }, {});
@@ -61,8 +60,6 @@ test("publication verifies the curve and configured guard, while legacy rollback
     { curvePolicy: "old", launchGuard: guard }, {}])
     assert.throws(() => assertLaunchRuntime(runtime, { LAUNCH_GUARD_ADDRESS: guard }), /does not match/);
   assert.throws(() => assertLaunchRuntime({ curvePolicy: CURVE_POLICY }, {}), /does not match/);
-  assertLaunchRuntime({}, {}, false);
-  assert.throws(() => assertLaunchRuntime({}, { LAUNCH_GUARD_ADDRESS: guard }, false), /does not match/);
 });
 
 test("guard selection isolates Base and requires vesting only for the selected first-buy candidate", () => {
@@ -72,10 +69,10 @@ test("guard selection isolates Base and requires vesting only for the selected f
   assertLaunchRuntime(current, vars);
   assert.throws(() => assertLaunchRuntime({ ...current, launchLockAvailable: false }, vars), /does not match/);
   assert.throws(() => assertLaunchRuntime({ ...current, launchGuard: legacy }, vars), /does not match/);
-  assertLaunchRuntime({ curvePolicy: CURVE_POLICY, launchGuard: null, launchLockAvailable: false }, vars, true, 8453);
-  assert.throws(() => assertLaunchRuntime(current, vars, true, 8453), /does not match/);
-  assertLaunchRuntime(current, { BASE_FIRST_BUY_GUARD_ADDRESS: vesting }, true, 8453);
-  assert.throws(() => assertLaunchRuntime({ ...current, launchLockAvailable: false }, { BASE_FIRST_BUY_GUARD_ADDRESS: vesting }, true, 8453), /does not match/);
+  assertLaunchRuntime({ curvePolicy: CURVE_POLICY, launchGuard: null, launchLockAvailable: false }, vars, 8453);
+  assert.throws(() => assertLaunchRuntime(current, vars, 8453), /does not match/);
+  assertLaunchRuntime(current, { BASE_FIRST_BUY_GUARD_ADDRESS: vesting }, 8453);
+  assert.throws(() => assertLaunchRuntime({ ...current, launchLockAvailable: false }, { BASE_FIRST_BUY_GUARD_ADDRESS: vesting }, 8453), /does not match/);
   // An explicit empty override suppresses the generic candidate as in runtimeFromEnv.
   assertLaunchRuntime({ curvePolicy: CURVE_POLICY, launchGuard: legacy, launchLockAvailable: false },
     { ...vars, ROBINHOOD_FIRST_BUY_GUARD_ADDRESS: "" });
@@ -128,19 +125,6 @@ test("release runtime checks respect per-chain treasury and Robinhood signing ov
     ENABLE_ROBINHOOD_TRANSACTIONS: "false" };
   await checkRuntime(releaseOrigin, { vars });
   await assert.rejects(() => checkRuntime(releaseOrigin, { vars: runtimeVars }), /configuration check failed.*4663/);
-});
-
-test("older rollback checks only legacy Robinhood endpoints and does not require scoped or lock capabilities", async (context) => {
-  const responses = runtimeResponses(), paths: string[] = [];
-  const { curvePolicy: _curve, launchGuard: _guard, launchLockAvailable: _lock, ...older } = responses["/api/config"];
-  context.mock.method(globalThis, "fetch", async (url: string) => {
-    const path = new URL(url).pathname; paths.push(path);
-    if (path === "/readyz") return Response.json(responses["/readyz"]);
-    if (path === "/api/config") return Response.json(older);
-    return new Response(null, { status: 404 });
-  });
-  await checkRuntime(releaseOrigin, { vars: { PLATFORM_TREASURY: runtimeVars.PLATFORM_TREASURY, ENABLE_MAINNET_TRANSACTIONS: "true" } }, false);
-  assert.deepEqual(paths, ["/readyz", "/api/config"]);
 });
 
 test("frozen inventory detects replacements and additions, and manifest covers encoded paths", () => {
@@ -216,37 +200,47 @@ test("success is recorded only after immutable publication, activation read-back
   assert.deepEqual(f.statuses.map(status => status.state), ["in_progress", "success"]);
 });
 
-test("failed online verification restores and verifies the previous version before recording failure", async () => {
+test("verification failure reports both worker versions without a second deployment", async () => {
   const f = lifecycle();
   f.flow.verify = async () => { throw new Error("file hash mismatch"); };
-  await assert.rejects(() => publishCandidate(f.flow), error => error instanceof ReleaseFailure && error.rollback === "verified");
-  assert.equal(f.getActive(), previousVersion);
-  assert.ok(f.events.indexOf("rollback-check") < f.events.indexOf("status:failure"));
-  assert.match(f.statuses.at(-1)!.description, /rollback=verified/);
-  assert.equal(f.statuses.some(status => status.state === "success"), false);
-});
-
-test("activation that succeeded remotely before CLI failure still rolls back", async () => {
-  const f = lifecycle(), activate = f.flow.activate;
-  f.flow.activate = async version => {
-    await activate(version);
-    if (version === candidateVersion) throw new Error("CLI lost its response");
-  };
-  await assert.rejects(() => publishCandidate(f.flow), error => error instanceof ReleaseFailure && error.rollback === "verified");
-  assert.equal(f.getActive(), previousVersion);
-  assert.match(f.statuses.at(-1)!.description, /rollback=verified/);
-});
-
-test("rollback failure is explicit and never recorded as success", async () => {
-  const f = lifecycle(), activate = f.flow.activate;
-  f.flow.verify = async () => { throw new Error("wrong Worker header"); };
-  f.flow.activate = async version => {
-    if (version === previousVersion) throw new Error("rollback API rejected");
-    await activate(version);
-  };
-  await assert.rejects(() => publishCandidate(f.flow), error => error instanceof ReleaseFailure && error.rollback === "failed" && error.rollbackError instanceof Error);
+  await assert.rejects(publishCandidate(f.flow), error => error instanceof ReleaseFailure && error.rollback === "manual_required");
   assert.equal(f.getActive(), candidateVersion);
-  assert.match(f.statuses.at(-1)!.description, /rollback=failed/);
+  assert.deepEqual(f.events.filter(e => e.startsWith("activate:")), [`activate:${candidateVersion}`]);
+  assert.equal(f.statuses.at(-1)?.description, `rollback=manual_required previous=${previousVersion} observed=${candidateVersion}`);
+  assert.deepEqual(f.statuses.map(s => s.state), ["in_progress", "failure"]);
+});
+
+test("an operator switching versions during the final rollback safety check wins", async () => {
+  const f = lifecycle(), external = "33333333-3333-4333-8333-333333333333";
+  f.flow.verify = async () => { throw new Error("failed smoke"); };
+  f.flow.rollbackAllowed = async () => {
+    if (f.getActive() === candidateVersion) f.setActive(external);
+    return true;
+  };
+  await assert.rejects(publishCandidate(f.flow), error => error instanceof ReleaseFailure && error.rollback === "external_change");
+  assert.equal(f.getActive(), external);
+  assert.deepEqual(f.events.filter(e => e.startsWith("activate:")), [`activate:${candidateVersion}`]);
+});
+
+test("failure to inspect an ambiguous activation never triggers another write", async () => {
+  const f = lifecycle();
+  f.flow.activate = async () => {
+    f.flow.activeVersion = async () => { throw new Error("read failed"); };
+    throw new Error("CLI lost its response");
+  };
+  await assert.rejects(publishCandidate(f.flow), error => error instanceof ReleaseFailure &&
+    error.rollback === "inspection_failed" && error.rollbackError instanceof Error);
+  assert.equal(f.statuses.at(-1)?.state, "failure");
+});
+
+test("activation that succeeded remotely before CLI failure requires review", async () => {
+  const f = lifecycle(), activate = f.flow.activate;
+  f.flow.activate = async version => {
+    await activate(version);
+    throw new Error("CLI lost its response");
+  };
+  await assert.rejects(publishCandidate(f.flow), error => error instanceof ReleaseFailure && error.rollback === "manual_required");
+  assert.equal(f.getActive(), candidateVersion);
 });
 
 test("an unrelated manual deployment after activation is not overwritten during failure recovery", async () => {
@@ -311,38 +305,11 @@ test("round13 candidate smoke requires the current admitted Base asset count, no
     if(path.endsWith("/first-buy/prices"))return Response.json({assets:[{priceUsd:"1"},{priceUsd:"2500"}]});
     if(path.endsWith("/stocks"))return Response.json(Array.from({length:path.includes("8453")?baseCount:1},()=>({verified:true})));
     if(path.endsWith("/buyback/engine"))return Response.json(path.includes("8453")?{kind:"base_splits_native",destinationChainId:4663}:{});
+    if(path.endsWith("/buyback/summary"))return Response.json({chainId:4663,scope:"shared_robinhood",available:false});
     assert(path.endsWith("/tokens"));return Response.json([]);
   });
-  await checkFunctionalSmoke(releaseOrigin,true,false);
-  for(const count of [ADMITTED_BASE_ASSET_COUNT-1,36]){baseCount=count;await assert.rejects(checkFunctionalSmoke(releaseOrigin,true,false),/Base pairing identity count/);}
-});
-
-test("round13 rollback smoke uses its immutable source list of 36 and does not change candidate expectations",async context=>{
-  const pm={ticker:"PM",symbol:"PMc",name:"Philip Morris",address:"0xB2000000000000000000008FC2A8C23cf5937b66",decimals:8};
-  const targetStocks=[...STOCKS.filter(stock=>stock.address.toLowerCase()!==pm.address.toLowerCase()),pm];
-  const rollbackCount=baseAssetCountFromSource(JSON.stringify(targetStocks));assert.equal(rollbackCount,36);
-  let baseCount=rollbackCount;
-  context.mock.method(globalThis,"fetch",async(url:string)=>{
-    const path=new URL(url).pathname;
-    if(path.endsWith("/first-buy/prices"))return Response.json({assets:[{priceUsd:"1"},{priceUsd:"2500"}]});
-    if(path.endsWith("/stocks"))return Response.json(Array.from({length:path.includes("8453")?baseCount:1},()=>({verified:true})));
-    if(path.endsWith("/buyback/engine"))return Response.json(path.includes("8453")?{kind:"base_splits_native",destinationChainId:4663}:{});
-    assert(path.endsWith("/tokens"));return Response.json([]);
-  });
-  await checkFunctionalSmoke(releaseOrigin,true,false,rollbackCount);
-  await assert.rejects(checkFunctionalSmoke(releaseOrigin,true,false),/Base pairing identity count/);
-  baseCount=ADMITTED_BASE_ASSET_COUNT;await checkFunctionalSmoke(releaseOrigin,true,false);
-  await assert.rejects(checkFunctionalSmoke(releaseOrigin,true,false,rollbackCount),/Base pairing identity count/);
-});
-
-test("round13 malformed or missing rollback asset lists never manufacture a usable count",async context=>{
-  const stock=STOCKS[0];
-  for(const source of [undefined,"", "not JSON","null","{}","[]",JSON.stringify([{}]),JSON.stringify([stock,stock]),
-    JSON.stringify([{...stock,address:"0x0000000000000000000000000000000000000000"}]),JSON.stringify([{...stock,decimals:-1}])])
-    assert.throws(()=>baseAssetCountFromSource(source as string),/locked rollback target's Base asset list/);
-  let calls=0;context.mock.method(globalThis,"fetch",async()=>{calls++;throw Error("Invalid expected counts must be rejected before HTTP");});
-  for(const count of [0,-1,NaN,Infinity,1.5])await assert.rejects(checkFunctionalSmoke(releaseOrigin,true,false,count),/Base pairing identity count is unavailable/);
-  assert.equal(calls,0);
+  await checkFunctionalSmoke(releaseOrigin);
+  for(const count of [ADMITTED_BASE_ASSET_COUNT-1,36]){baseCount=count;await assert.rejects(checkFunctionalSmoke(releaseOrigin),/Base pairing identity count/);}
 });
 
 function deployedCollectorManifest(): BaseCollectorManifest {
@@ -377,19 +344,6 @@ test("a deployed Collector rejects pre-Collector rollback and requires the same 
   assert.equal(await baseRollbackCompatible(compatible),true);
   prior.constants.operationsTreasury="0x6666666666666666666666666666666666666666";
   assert.equal(await baseRollbackCompatible(compatible),false,"same address cannot waive graph differences");
-});
-
-test("pre-Collector rollback smoke uses only the existing Robinhood functional endpoints", async context => {
-  const paths: string[] = [];
-  context.mock.method(globalThis, "fetch", async (url: string) => {
-    const path = new URL(url).pathname; paths.push(path);
-    if (path.endsWith("/first-buy/prices")) return Response.json({ assets: [{ priceUsd: null }, { priceUsd: "1" }] });
-    if (path.endsWith("/stocks")) return Response.json([{ verified: true }]);
-    if (path.endsWith("/tokens")) return Response.json({ items: [], nextCursor: null });
-    return new Response(null, { status: 404 });
-  });
-  await checkFunctionalSmoke(releaseOrigin, false);
-  assert(paths.every(path => path.startsWith("/api/chains/4663/") && !path.includes("/buyback/")));
 });
 
 test("uploaded runtime flags must equal the frozen source even while persistent Base control is paused", () => {
@@ -478,13 +432,6 @@ test("rollback requires recovery version 7; older maintenance and destination po
 });
 
 
-test("summary capability is read from locked app source, never from HTTP failure or a comment",()=>{
- assert.equal(supportsBuybackSummary('app.get("/api/buyback/summary", route(async () => {}));'),true);
- assert.equal(supportsBuybackSummary('app.get("/api/buyback/engine", route(async () => {}));'),false);
- assert.equal(supportsBuybackSummary('// app.get("/api/buyback/summary", route(async () => {}));'),false);
- assert.equal(supportsBuybackSummary(readFileSync(new URL("../server/app.ts",import.meta.url),"utf8")),true);
-});
-
 // ---- NFT mode (plan Task 12 Step 4) ------------------------------------------------------------------------------------------
 const nftFactory = "0x5555555555555555555555555555555555555555";
 const deployedNftManifest: NftVaultManifest = { ...NFT_VAULT_MANIFEST, chains: { ...NFT_VAULT_MANIFEST.chains,
@@ -499,14 +446,6 @@ test("checkRuntime records the Robinhood runtime's NFT mode; a runtime without n
   assert.deepEqual(paths, Object.keys(responses), "no extra request: nftMode is read from the configs already checked");
   for (const [path, response] of Object.entries(responses)) if (path.endsWith("/config")) Object.assign(response, { nftMode: nftConfig(path.includes("8453") ? 8453 : 4663, false) });
   assert.deepEqual(await checkRuntime(releaseOrigin, { vars: { ...runtimeVars, NFT_MODE_ENABLED: "false" } }), { nftMode: { enabled: false, vaultFactory: null } });
-  // An older rollback target answers only the legacy endpoints, without nftMode.
-  const { nftMode: _nft, curvePolicy: _curve, launchGuard: _guard, launchLockAvailable: _lock, ...older } = responses["/api/config"] as Record<string, unknown>;
-  context.mock.method(globalThis, "fetch", async (url: string) => {
-    const path = new URL(url).pathname;
-    return path === "/readyz" ? Response.json(responses["/readyz"]) : path === "/api/config" ? Response.json(older) : new Response(null, { status: 404 });
-  });
-  assert.deepEqual(await checkRuntime(releaseOrigin, { vars: { PLATFORM_TREASURY: runtimeVars.PLATFORM_TREASURY, ENABLE_MAINNET_TRANSACTIONS: "true" } }, false),
-    { nftMode: { enabled: false, vaultFactory: null } });
 });
 
 test("an enabled NFT runtime must follow the exact committed flag and expose the committed verified vault factory", async context => {
@@ -518,19 +457,19 @@ test("an enabled NFT runtime must follow the exact committed flag and expose the
   context.mock.method(globalThis, "fetch", async (url: string) => Response.json(responses[new URL(url).pathname as keyof typeof responses]));
   const on = { vars: { ...runtimeVars, NFT_MODE_ENABLED: "true" } };
   set(true);
-  assert.deepEqual(await checkRuntime(releaseOrigin, on, true, deployedNftManifest), { nftMode: { enabled: true, vaultFactory: nftFactory } });
+  assert.deepEqual(await checkRuntime(releaseOrigin, on, deployedNftManifest), { nftMode: { enabled: true, vaultFactory: nftFactory } });
   await assert.rejects(checkRuntime(releaseOrigin, on), /without the committed verified vault factory/, "the committed manifest is not deployed yet");
   set(true, null);
-  await assert.rejects(checkRuntime(releaseOrigin, on, true, deployedNftManifest), /without the committed verified vault factory/);
+  await assert.rejects(checkRuntime(releaseOrigin, on, deployedNftManifest), /without the committed verified vault factory/);
   set(true, "0x6666666666666666666666666666666666666666");
-  await assert.rejects(checkRuntime(releaseOrigin, on, true, deployedNftManifest), /without the committed verified vault factory/);
+  await assert.rejects(checkRuntime(releaseOrigin, on, deployedNftManifest), /without the committed verified vault factory/);
   set(false);
-  await assert.rejects(checkRuntime(releaseOrigin, on, true, deployedNftManifest), /NFT mode runtime differs/, "the committed flag is on but the runtime is off");
+  await assert.rejects(checkRuntime(releaseOrigin, on, deployedNftManifest), /NFT mode runtime differs/, "the committed flag is on but the runtime is off");
   set(true);
-  await assert.rejects(checkRuntime(releaseOrigin, { vars: { ...runtimeVars, NFT_MODE_ENABLED: "TRUE" } }, true, deployedNftManifest), /NFT mode runtime differs/,
+  await assert.rejects(checkRuntime(releaseOrigin, { vars: { ...runtimeVars, NFT_MODE_ENABLED: "TRUE" } }, deployedNftManifest), /NFT mode runtime differs/,
     "only the exact string true enables NFT mode");
   Object.assign(responses["/api/chains/8453/config"], { nftMode: nftConfig(8453, true) });
-  await assert.rejects(checkRuntime(releaseOrigin, on, true, deployedNftManifest), /NFT mode runtime differs.*8453/, "Base stays locked");
+  await assert.rejects(checkRuntime(releaseOrigin, on, deployedNftManifest), /NFT mode runtime differs.*8453/, "Base stays locked");
   for (const malformed of [null, { enabled: "true", vaultFactory: null }, { enabled: true, vaultFactory: "factory" }, { enabled: false }])
     assert.throws(() => nftModeRuntime(malformed), /NFT mode runtime configuration is malformed/);
   assert.deepEqual(nftModeRuntime(undefined), { enabled: false, vaultFactory: null });
@@ -555,8 +494,8 @@ test("a flag-on release whose database lacks the NFT single-use indexes fails th
     const nftMode = await runtimeNftMode(guards);
     for (const path of ["/api/config", "/api/chains/4663/config"] as const) Object.assign(responses[path], { nftMode });
     Object.assign(responses["/api/chains/8453/config"], { nftMode: nftConfig(8453, false) });
-    if (guards) assert.deepEqual(await checkRuntime(releaseOrigin, on, true, deployedNftManifest), { nftMode: { enabled: true, vaultFactory: nftFactory } });
-    else await assert.rejects(checkRuntime(releaseOrigin, on, true, deployedNftManifest), /NFT mode runtime differs from the committed release .*\(4663\)/,
+    if (guards) assert.deepEqual(await checkRuntime(releaseOrigin, on, deployedNftManifest), { nftMode: { enabled: true, vaultFactory: nftFactory } });
+    else await assert.rejects(checkRuntime(releaseOrigin, on, deployedNftManifest), /NFT mode runtime differs from the committed release .*\(4663\)/,
       "the committed flag is on, but without migration 20261014120000 the runtime reports NFT mode off");
   }
 });
@@ -568,26 +507,28 @@ test("the functional smoke lists NFT coins only for an enabled runtime and keeps
   context.mock.method(globalThis, "fetch", async (url: string) => {
     const target = new URL(url); paths.push(`${target.pathname}${target.search}`);
     if (target.pathname.endsWith("/first-buy/prices")) return Response.json({ assets: [{ priceUsd: "1" }, { priceUsd: "2500" }] });
-    if (target.pathname.endsWith("/stocks")) return Response.json([{ verified: true }]);
+    if (target.pathname.endsWith("/stocks")) return Response.json(Array.from({length:ADMITTED_BASE_ASSET_COUNT},()=>({verified:true})));
+    if (target.pathname.endsWith("/buyback/engine")) return Response.json({kind:"base_splits_native",destinationChainId:4663});
+    if (target.pathname.endsWith("/buyback/summary")) return Response.json({chainId:4663,scope:"shared_robinhood",available:false});
     if (target.pathname.endsWith("/tokens") && target.search === "?nft=any") return status === 200 ? Response.json(listing) : new Response(null, { status });
     if (target.pathname.endsWith("/tokens")) return Response.json({ items: [], nextCursor: null });
     return new Response(null, { status: 404 });
   });
   const disabled = await checkFunctionalSmoke(releaseOrigin, false);
   assert.equal(paths.some(path => path.includes("nft=")), false, "a disabled or pre-NFT runtime gets exactly the earlier smoke");
-  assert.equal(disabled[0].nftListing, "not_run");
+  assert.equal(disabled[1].nftListing, "not_run");
   paths.length = 0;
-  const enabled = await checkFunctionalSmoke(releaseOrigin, false, true, ADMITTED_BASE_ASSET_COUNT, true);
+  const enabled = await checkFunctionalSmoke(releaseOrigin, true);
   assert(paths.includes("/api/chains/4663/tokens?nft=any"));
-  assert.equal(enabled[0].nftListing, "passed"); assert.equal(enabled[0].nftCoins, 1);
+  assert.equal(enabled[1].nftListing, "passed"); assert.equal(enabled[1].nftCoins, 1);
   listing = [];
-  assert.equal((await checkFunctionalSmoke(releaseOrigin, false, true, ADMITTED_BASE_ASSET_COUNT, true))[0].nftCoins, 0, "an empty listing is valid");
+  assert.equal((await checkFunctionalSmoke(releaseOrigin, true))[1].nftCoins, 0, "an empty listing is valid");
   for (const bad of [{ items: [] }, [{ address: runtimeVars.PLATFORM_TREASURY }], [{ nft: { chainId: 8453 } }], [null]]) {
     listing = bad;
-    await assert.rejects(checkFunctionalSmoke(releaseOrigin, false, true, ADMITTED_BASE_ASSET_COUNT, true), /malformed NFT coin listing/);
+    await assert.rejects(checkFunctionalSmoke(releaseOrigin, true), /malformed NFT coin listing/);
   }
   status = 404;
-  await assert.rejects(checkFunctionalSmoke(releaseOrigin, false, true, ADMITTED_BASE_ASSET_COUNT, true), /HTTP 404/);
+  await assert.rejects(checkFunctionalSmoke(releaseOrigin, true), /HTTP 404/);
 });
 
 test("supportsNftMode reads the rollback target's marker; a target without it counts as NFT mode disabled", () => {

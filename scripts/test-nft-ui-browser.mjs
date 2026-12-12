@@ -304,7 +304,8 @@ try {
     assert.equal(state.sends[3].to.toLowerCase(), museCoin.address.toLowerCase());
     assert.deepEqual(decodeFunctionData({ abi: erc20Abi, data: state.sends[3].data }).args, [museTreasury, 2n * 10n ** 18n]);
     assert.equal(state.sends.length, 4);
-    const history = await page.evaluate(() => JSON.parse(localStorage.getItem('musegod.transactions.v1') || '[]'));
+    const history = await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('musegod.transactions.v2.4663.'))
+      .map(key => JSON.parse(localStorage.getItem(key))));
     assert.deepEqual(history.map(row => row.action), ['treasury', 'treasury', 'treasury', 'treasury']);
     assert(state.stubbed.length >= 1 && state.stubbed.every(url => url === 'https://musegod.org/muse/art/480/1.jpg'), 'only the Muse art is stubbed');
     await finish(run);

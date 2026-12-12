@@ -9,6 +9,10 @@ import { assertBuybackBatchId, assertBuybackAuditRecord, assertLaunchClaim, post
 function assertSequence(value: unknown): asserts value is string {
   if (typeof value !== "string" || !/^(?:0|[1-9]\d*)$/.test(value) || BigInt(value) >= 2n ** 256n) throw new Error("Invalid history sequence");
 }
+function tokenBlockMatch(token: TokenRecord) {
+  return `&payload->>blockNumber=${token.blockNumber ? "eq." + encodeURIComponent(token.blockNumber) : "is.null"}` +
+    `&payload->>blockHash=${token.blockHash ? "eq." + encodeURIComponent(token.blockHash) : "is.null"}`;
+}
 export type StoreBackend = {
   [K in Exclude<keyof Store, "db">]: Store[K] extends (...a: infer A) => infer R
     ? (...a: A) => R | Promise<R>
@@ -137,8 +141,8 @@ export class SupabaseStore implements StoreBackend {
   async deferLaunch(hash: string, retryAt: number) {
     await this.request("rpc/musegod_defer_launch", "POST", {p_scope:this.scope,p_hash:hash.toLowerCase(),p_retry_at:retryAt});
   }
-  async finalizeLaunch(hash: string) {
-    await this.request(`musegod_pending_launches?${this.where()}&hash=eq.${encodeURIComponent(hash.toLowerCase())}&status=eq.confirmed`, "PATCH", {finalized:true});
+  async finalizeLaunch(hash: string, blockHash: string) {
+    await this.request(`musegod_pending_launches?${this.where()}&hash=eq.${encodeURIComponent(hash.toLowerCase())}&status=eq.confirmed&block_hash=eq.${encodeURIComponent(blockHash)}`, "PATCH", {finalized:true});
   }
   async saveBuybackBatch(batch: BuybackBatchRecord) {
     assertBuybackBatchId(batch.id);
@@ -272,7 +276,9 @@ export class SupabaseStore implements StoreBackend {
       const [read] = await this.request<{ payload: TokenRecord }[]>(`${row}&select=payload&limit=1`);
       if (!read) return;
       const stored = read.payload;
+      if (stored.blockNumber !== token.blockNumber || (stored.blockHash && stored.blockHash !== token.blockHash)) return;
       const written = await this.request<unknown[]>(`${row}${matches(stored.nftVerification?.status, "payload->nftVerification", "status")}` +
+        tokenBlockMatch(stored) +
         `${matches(stored.launchFee?.txHash, "payload->launchFee", "txHash")}${matches(stored.nftVerification?.feeClaim?.txHash, "payload->nftVerification->feeClaim", "txHash")}` +
         "&select=address", "PATCH", { payload: provenanceUpgrade(token, stored) }, "return=representation");
       if (Array.isArray(written) && written.length) return;
@@ -287,7 +293,7 @@ export class SupabaseStore implements StoreBackend {
     if (!token.nft || !token.transactionHash || !token.nftVerification) return;
     const row = `musegod_tokens?${this.where()}&address=eq.${encodeURIComponent(token.address.toLowerCase())}` +
       `&tx_hash=eq.${encodeURIComponent(token.transactionHash.toLowerCase())}&payload->nft=not.is.null` +
-      `&payload->>openingValuationUnverified=${token.openingValuationUnverified ? "eq.true" : "is.null"}`;
+      `&payload->>openingValuationUnverified=${token.openingValuationUnverified ? "eq.true" : "is.null"}` + tokenBlockMatch(token);
     await this.request(`${row}&payload->nftVerification->>status=eq.unverified`, "PATCH", { payload: token }, "return=minimal");
     await this.request(`${row}&payload->nftVerification=is.null`, "PATCH", { payload: token }, "return=minimal");
   }
@@ -361,16 +367,18 @@ export class SupabaseStore implements StoreBackend {
       retryAt: r.retry_at, attempts: r.attempts, finalized: r.finalized,
     }));
   }
-  async launchStatus(
-    hash: string,
-    status: string,
-    blockHash: string | null = null,
-  ) {
+  async launchAnchor(hash: string) {
+    const [row] = await this.request<{ plan_id: string; status: string; block_hash: string | null; finalized: boolean }[]>(
+      `musegod_pending_launches?${this.where()}&hash=eq.${encodeURIComponent(hash.toLowerCase())}&select=plan_id,status,block_hash,finalized&limit=1`);
+    return row ? { planId: row.plan_id, status: row.status, blockHash: row.block_hash, finalized: row.finalized } : null;
+  }
+  async launchStatus(...[hash, status, blockHash, registration]: Parameters<Store["launchStatus"]>) {
     await this.request("rpc/musegod_mark_launch", "POST", {
       p_scope: this.scope,
       p_hash: hash.toLowerCase(),
       p_status: status,
-      p_block_hash: blockHash,
+      p_block_hash: blockHash ?? null,
+      p_registration: registration ?? null,
     });
   }
   async removeToken(hash: string) {

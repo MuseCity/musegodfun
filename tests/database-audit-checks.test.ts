@@ -20,7 +20,7 @@ test("verification cleanup includes launch claims even when a probe throws befor
   assert.match(cleanup, /if \(!verificationFailed\) throw cleanupError/, "cleanup failures cannot mask the original assertion");
 });
 
-test("database operator verification checks actual audit CAS and missing legacy RPCs in isolated scopes",async(t)=>{
+test("database operator verification checks audit CAS and deletes the probe only in isolated scopes",async(t)=>{
  const calls:any[]=[],url="https://fixture.supabase.co",key="isolated-test-key",store=new SupabaseStore(url,key,"verify-round-four");let saved:any=null;
  t.mock.method(globalThis,"fetch",async(raw:string,init:RequestInit)=>{
   const body=init.body&&JSON.parse(init.body as string);calls.push({raw,method:init.method,body});
@@ -28,20 +28,23 @@ test("database operator verification checks actual audit CAS and missing legacy 
   if(init.method==="DELETE"){saved=null;return new Response(null,{status:204});}
   return Response.json({code:"PGRST202"},{status:404});
  });
- await assertNativeAuditDatabaseMigration(store,url,key);assert.equal(calls.length,5);assert.equal(saved,null);
+ await assertNativeAuditDatabaseMigration(store);assert.equal(calls.length,3);assert.equal(saved,null);
  assert(calls.filter(row=>row.body).every(row=>row.body.p_scope==="verify-round-four"));
- await assert.rejects(()=>assertNativeAuditDatabaseMigration(new SupabaseStore(url,key,"base"),url,key),/isolated verify scope/);
+ assert.equal(calls[2].method,"DELETE");
+ assert.equal(new URL(calls[2].raw).searchParams.get("id"),`eq.${calls[0].body.p_next.id}`);
+ await assert.rejects(()=>assertNativeAuditDatabaseMigration(new SupabaseStore(url,key,"base")),/isolated verify scope/);
+ assert.equal(calls.length,3);
 });
 
-test("missing CAS, callable unbounded helpers and transient RPC failures cannot pass migration verification",async(t)=>{
- const url="https://fixture.supabase.co",key="test-only",store=new SupabaseStore(url,key,"verify-rpc-check");let mode="cas-missing",count=0;
- t.mock.method(globalThis,"fetch",async(raw:string,init:RequestInit)=>{
-  if(raw.endsWith("musegod_compare_and_set_buyback_audit")){if(mode==="cas-missing")return Response.json({code:"PGRST202"},{status:404});return Response.json(count++%2===0);}
-  if(init.method==="DELETE")return new Response(null,{status:204});
-  return mode==="legacy-exists"?Response.json({code:"P0001"},{status:400}):Response.json({code:"temporary"},{status:503});
- });
- await assert.rejects(()=>assertNativeAuditDatabaseMigration(store,url,key),/Database request failed/);
- for(mode of ["legacy-exists","transient"]){count=0;await assert.rejects(()=>assertNativeAuditDatabaseMigration(store,url,key),/absence could not be verified/);}
+test("missing, unavailable or incorrect audit CAS cannot pass migration verification",async(t)=>{
+ const store=new SupabaseStore("https://fixture.supabase.co","test-only","verify-rpc-check");
+ let status=404,accepted=false;
+ t.mock.method(globalThis,"fetch",async()=>Response.json(accepted,{status}));
+ for(status of [404,503])await assert.rejects(()=>assertNativeAuditDatabaseMigration(store),/Database request failed/);
+ status=200;
+ await assert.rejects(()=>assertNativeAuditDatabaseMigration(store),/absent or cannot commit/);
+ accepted=true;
+ await assert.rejects(()=>assertNativeAuditDatabaseMigration(store),/reject a stale expectation/);
 });
 
 test("Posts database verification rejects stale release commands and incomplete refunds in its own scope",async(t)=>{

@@ -79,16 +79,8 @@ export function assertBuybackAuditRecord(value:unknown):asserts value is Buyback
   const record=value as BuybackBatchRecord;assertBuybackBatchId(record.id);
   if(!record.id.startsWith("internal_native_")||typeof record.protocol!=="string"||!/^internal_native_[a-z0-9_]+$/.test(record.protocol))throw new Error("Only internal native audit metadata can use audit CAS");
 }
-// Historical schemas are restored only by the explicit empty-target restore
-// tool. Normal startup never creates, writes or deletes a retired ledger.
-const legacyLedgerSchemas: Record<string,string> = {
-  vault_ledger_state: "CREATE TABLE vault_ledger_state(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL,payload TEXT NOT NULL)",
-  vault_ledger_blocks: "CREATE TABLE vault_ledger_blocks(number INTEGER PRIMARY KEY,payload TEXT NOT NULL)",
-  vault_ledger_events: "CREATE TABLE vault_ledger_events(id TEXT PRIMARY KEY,block_number INTEGER NOT NULL,transaction_index INTEGER NOT NULL,log_index INTEGER NOT NULL,payload TEXT NOT NULL)",
-  custody_ledger_state: "CREATE TABLE custody_ledger_state(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL)",
-  custody_ledger_blocks: "CREATE TABLE custody_ledger_blocks(ledger_id TEXT NOT NULL,number INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(ledger_id,number))",
-  custody_ledger_events: "CREATE TABLE custody_ledger_events(ledger_id TEXT NOT NULL,id TEXT NOT NULL,block_number INTEGER NOT NULL,transaction_index INTEGER NOT NULL,log_index INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(ledger_id,id))",
-};
+const BACKUP_TABLES = ["plans", "tokens", "snapshots", "quota", "pending_launches", "buyback_batches", "protected_plans", "runtime_control", ...POST_TABLES];
+
 export class Store {
   readonly db: DatabaseSync;
   private readonly budgetDb: DatabaseSync;
@@ -257,7 +249,9 @@ export class Store {
     return (rows as {payload:string}[]).map(row => JSON.parse(row.payload));
   }
   deferLaunch(hash: string, retryAt: number) { this.db.prepare("UPDATE pending_launches SET retry_at=?,attempts=attempts+1 WHERE hash=?").run(retryAt,hash.toLowerCase()); }
-  finalizeLaunch(hash: string) { this.db.prepare("UPDATE pending_launches SET finalized=1 WHERE hash=? AND status='confirmed'").run(hash.toLowerCase()); }
+  finalizeLaunch(hash: string, blockHash: string) {
+    this.db.prepare("UPDATE pending_launches SET finalized=1 WHERE hash=? AND status='confirmed' AND block_hash=?").run(hash.toLowerCase(), blockHash);
+  }
   saveBuybackBatch(batch: BuybackBatchRecord) {
     assertBuybackBatchId(batch.id);
     const now = Date.now();
@@ -296,12 +290,10 @@ export class Store {
     return (rows as { payload: string; updated_at: number; sequence:string }[]).map(row => ({ ...JSON.parse(row.payload), updatedAt: row.updated_at,sequence:row.sequence }));
   }
   backup(): Record<string, unknown> {
-    // SQLite backups include runtime controls and the complete journal, with no display-list caps.
-    const tables = ["metadata", "plans", "tokens", "snapshots", "quota", "pending_launches", "buyback_batches", "protected_plans", "runtime_control", "vault_ledger_state", "vault_ledger_blocks", "vault_ledger_events", "custody_ledger_state", "custody_ledger_blocks", "custody_ledger_events", ...POST_TABLES];
+    const tables = ["metadata", ...BACKUP_TABLES];
     this.db.exec("BEGIN");
     try {
-      const existing = new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as {name:string}[]).map(row=>row.name));
-      const backup = { version: 3, sqlite: true, tables: Object.fromEntries(tables.filter(table=>existing.has(table)).map(table => [table, this.db.prepare(table === "buyback_batches" ? "SELECT *,CAST(rowid AS TEXT) AS sequence FROM buyback_batches" : `SELECT * FROM ${table}`).all()])) };
+      const backup = { version: 3, sqlite: true, tables: Object.fromEntries(tables.map(table => [table, this.db.prepare(table === "buyback_batches" ? "SELECT *,CAST(rowid AS TEXT) AS sequence FROM buyback_batches" : `SELECT * FROM ${table}`).all()])) };
       // The cross-chain Posts image counter lives in the shared budget database; restore merges it by maximum.
       backup.tables.post_global_rates = this.budgetDb.prepare("SELECT * FROM post_global_rates").all();
       this.db.exec("COMMIT"); return backup;
@@ -310,21 +302,13 @@ export class Store {
   restore(backup: unknown) {
     const value = backup as { version?: number; sqlite?: boolean; tables?: Record<string, Record<string, unknown>[]> };
     if (!value || value.version !== 3 || !value.sqlite || !value.tables || !Array.isArray(value.tables.metadata)) throw new Error("Unsupported SQLite backup");
-    const tables = ["plans", "tokens", "snapshots", "quota", "pending_launches", "buyback_batches", "protected_plans", "runtime_control", "vault_ledger_state", "vault_ledger_blocks", "vault_ledger_events", "custody_ledger_state", "custody_ledger_blocks", "custody_ledger_events", ...POST_TABLES];
     const sourceChain = value.tables.metadata.find(row => row.key === "chainId")?.value;
     const targetChain = (this.db.prepare("SELECT value FROM metadata WHERE key='chainId'").get() as { value: string }).value;
     if (sourceChain !== targetChain) throw new Error("Backup network does not match restore target");
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const existing = new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as {name:string}[]).map(row=>row.name));
-      if (tables.some(table => existing.has(table) && !!this.db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get())) throw new Error("Restore target is not empty");
-      for (const table of tables) {
-        if (!existing.has(table)) {
-          if (!Object.hasOwn(value.tables,table)) continue;
-          const schema = legacyLedgerSchemas[table];
-          if (!schema) throw new Error("Restore target schema is unavailable");
-          this.db.exec(schema);
-        }
+      if (BACKUP_TABLES.some(table => this.db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get())) throw new Error("Restore target is not empty");
+      for (const table of BACKUP_TABLES) {
         const columns = (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(row => row.name);
         for (const row of value.tables[table] || []) {
           const keys=table === "buyback_batches" && row.sequence !== undefined ? ["rowid",...columns] : columns;
@@ -446,18 +430,51 @@ export class Store {
     }[];
     return rows.map(row=>({...row,finalized:!!row.finalized}));
   }
-  launchStatus(hash: string, status: string, blockHash: string | null = null) {
-    this.db
-      .prepare(
-        "UPDATE pending_launches SET status=?,block_hash=?,updated_at=? WHERE hash=?",
-      )
-      .run(status, blockHash, Date.now(), hash.toLowerCase());
-    if (status === "confirmed")
-      this.db
-        .prepare(
-          "UPDATE pending_launches SET status='replaced',updated_at=? WHERE hash<>? AND plan_id=(SELECT plan_id FROM pending_launches WHERE hash=?)",
-        )
-        .run(Date.now(), hash.toLowerCase(), hash.toLowerCase());
+  launchAnchor(hash: string) {
+    const row = this.db.prepare("SELECT plan_id AS planId,status,block_hash AS blockHash,finalized FROM pending_launches WHERE hash=?")
+      .get(hash.toLowerCase()) as { planId: string; status: string; blockHash: string | null; finalized: number } | undefined;
+    return row ? { ...row, finalized: !!row.finalized } : null;
+  }
+  /** For pending, blockHash is the exact orphaned block, not the new value.
+   * Reopen its displaced candidates in the same commit that removes the orphan. */
+  launchStatus(hash: string, ...[status, blockHash, registration]:
+    | [status: "confirmed", blockHash: string, registration: { planId: string; token: TokenRecord }]
+    | [status: "pending", blockHash: string]
+    | [status: "failed"]) {
+    hash = hash.toLowerCase();
+    const now = Date.now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.launchAnchor(hash);
+      if (!row) throw new Error("Launch is not tracked");
+      if (status === "confirmed") {
+        if (!blockHash || (row.blockHash && row.blockHash !== blockHash) ||
+          (row.finalized && (row.status !== "confirmed" || row.blockHash !== blockHash)) ||
+          !registration || registration.planId !== row.planId || registration.token.transactionHash !== hash ||
+          registration.token.blockHash !== blockHash || !registration.token.blockNumber ||
+          this.db.prepare("SELECT 1 FROM pending_launches WHERE plan_id=? AND hash<>? AND (finalized OR status='confirmed')").get(row.planId,hash))
+          throw new Error("Launch confirmation no longer matches the catalog");
+        this.saveToken(registration.token);
+        const token = this.tokenByTxHash(hash);
+        if (!token || (token.blockHash && token.blockHash !== blockHash) ||
+          token.address.toLowerCase() !== registration.token.address.toLowerCase() ||
+          token.blockNumber !== registration.token.blockNumber)
+          throw new Error("Launch confirmation no longer matches the catalog");
+        this.db.prepare("UPDATE pending_launches SET status='confirmed',block_hash=?,updated_at=? WHERE hash=?").run(blockHash,now,hash);
+        this.db.prepare("UPDATE pending_launches SET status='replaced',updated_at=? WHERE plan_id=? AND hash<>? AND status='pending' AND NOT finalized")
+          .run(now,row.planId,hash);
+      } else {
+        if (row.finalized || (status === "pending"
+          ? !blockHash || row.blockHash !== blockHash || row.status !== "confirmed"
+          : row.status !== "pending")) throw new Error("Launch changed while its receipt was checked");
+        this.removeToken(hash);
+        if (status === "pending") {
+          this.db.prepare("UPDATE pending_launches SET status='pending',block_hash=NULL,retry_at=0,attempts=0,updated_at=? WHERE plan_id=? AND (hash=? OR status='replaced') AND NOT finalized")
+            .run(now,row.planId,hash);
+        } else this.db.prepare("UPDATE pending_launches SET status='failed',block_hash=NULL,updated_at=? WHERE hash=?").run(now,hash);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   removeToken(hash: string) {
     this.db
@@ -514,8 +531,12 @@ export class Store {
     try {
       const row = this.db.prepare("SELECT payload FROM tokens WHERE address=? AND lower(tx_hash)=lower(?) AND json_extract(payload,'$.openingValuationUnverified') IS NOT NULL")
         .get(token.address.toLowerCase(), token.transactionHash) as { payload: string } | undefined;
-      if (row) this.writeToken(() => this.db.prepare("UPDATE tokens SET payload=? WHERE address=?")
-        .run(JSON.stringify(provenanceUpgrade(token, JSON.parse(row.payload))), token.address.toLowerCase()));
+      if (row) {
+        const stored: TokenRecord = JSON.parse(row.payload);
+        if (stored.blockNumber === token.blockNumber && (!stored.blockHash || stored.blockHash === token.blockHash))
+          this.writeToken(() => this.db.prepare("UPDATE tokens SET payload=? WHERE address=?")
+            .run(JSON.stringify(provenanceUpgrade(token, stored)), token.address.toLowerCase()));
+      }
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
@@ -528,8 +549,10 @@ export class Store {
     this.writeToken(() => this.db
       .prepare(`UPDATE tokens SET payload=? WHERE address=? AND lower(tx_hash)=lower(?) AND json_extract(payload,'$.nft') IS NOT NULL
         AND (json_extract(payload,'$.nftVerification.status') IS NULL OR json_extract(payload,'$.nftVerification.status')='unverified')
-        AND json_extract(payload,'$.openingValuationUnverified') IS ?`)
-      .run(JSON.stringify(token), token.address.toLowerCase(), token.transactionHash, token.openingValuationUnverified ? 1 : null));
+        AND json_extract(payload,'$.openingValuationUnverified') IS ?
+        AND json_extract(payload,'$.blockNumber') IS ? AND json_extract(payload,'$.blockHash') IS ?`)
+      .run(JSON.stringify(token), token.address.toLowerCase(), token.transactionHash, token.openingValuationUnverified ? 1 : null,
+        token.blockNumber, token.blockHash ?? null));
   }
   tokens(): TokenRecord[] {
     return (

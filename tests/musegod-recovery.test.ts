@@ -1,3 +1,4 @@
+import { transactionStorage } from "./transaction-storage";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -235,7 +236,7 @@ test("recovery is read-only, respects the RPC chain and cannot reinterpret legac
 
 test("browser parsing preserves legacy rows and discards only malformed MUSEGOD recovery metadata", () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  const legacy = { ...pending(), action: "launch" as const, musegodRecovery: undefined };
+  const legacy = { ...pending(), hash: blockHash(499n), action: "launch" as const, musegodRecovery: undefined };
   const invalidRows = [
     { to: MUSEGOD.token }, { dataHash: "0x1" }, { value: -1 }, { value: "-1" },
     { fromBlock: 10 }, { fromBlock: "-1" }, { checkedBlock: "9" }, { checkedBlock: "bad" },
@@ -243,9 +244,12 @@ test("browser parsing preserves legacy rows and discards only malformed MUSEGOD 
     musegodRecovery: { ...pending().musegodRecovery!, ...patch },
   }));
   const good = pending(), badNonce = { ...pending(), hash: blockHash(500n), nonce: "7" };
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
-    getItem: () => JSON.stringify([legacy, good, badNonce, ...invalidRows]),
-  } });
+  const values = new Map<string, string>();
+  for (const [at, row] of [legacy, good, badNonce, ...invalidRows].entries())
+    values.set(`musegod.transactions.v2.4663.${row.hash}`, JSON.stringify({ ...row, at }));
+  values.set(`musegod.transactions.v2.4663.${newHash}`, "broken json");
+  values.set(`musegod.transactions.v2.8453.${good.hash}`, JSON.stringify(good));
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: transactionStorage(values) });
   try {
     const loaded = transactions();
     assert.equal(loaded.length, 3 + invalidRows.length);

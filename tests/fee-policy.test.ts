@@ -185,11 +185,14 @@ test(`already broadcast ${legacyPolicy ?? "unmarked"}${usdSnapshot ? " fixed USD
       trackLaunch: async (...args: unknown[]) => tracked.push(args),
       pendingLaunches: async () => [{ hash, planId: plan.id, status: "pending", blockHash: null }],
       tokens: async () => saved,
-      tokenByTxHash: async () => null,
+      token: async () => saved[0] ?? null,
+      tokenByTxHash: async () => saved[0] ?? null,
       deferLaunch: async () => {},
-      saveToken: async (token: TokenRecord) => saved.push(token),
       upgradeTokenProvenance: async () => {},
-      launchStatus: async (...args: unknown[]) => statuses.push(args),
+      launchStatus: async (hash: Hex, status: string, block: Hex, registration: { planId: string; token: TokenRecord }) => {
+        saved.push(registration.token);
+        statuses.push([hash, status, block, registration.planId]);
+      },
     },
   }) as LaunchpadService;
   await assert.rejects(() => service.validateLaunch(creator, plan.data), /curve policy has changed|fee policy has changed|preview expired/);
@@ -203,7 +206,7 @@ test(`already broadcast ${legacyPolicy ?? "unmarked"}${usdSnapshot ? " fixed USD
   assert.equal(saved[0].feeTreasury, legacyPolicy ? treasury : undefined);
   assert.equal(saved[0].openingCap, usdSnapshot ? "50" : "100", "Recovery preserves original paired-unit valuation");
   assert.deepEqual(saved[0].openingValuation, plan.openingValuation, "Recovery preserves original USD evidence only when it exists");
-  assert.deepEqual(statuses, [[hash, "confirmed", blockHash]]);
+  assert.deepEqual(statuses, [[hash, "confirmed", blockHash, plan.id]]);
 });
 
 

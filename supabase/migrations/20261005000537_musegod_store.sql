@@ -166,23 +166,6 @@ REVOKE ALL ON FUNCTION public.musegod_find_plan(p_scope text, p_creator text, p_
 
 GRANT EXECUTE ON FUNCTION public.musegod_find_plan(p_scope text, p_creator text, p_data text) TO service_role;
 
-CREATE OR REPLACE FUNCTION public.musegod_mark_launch(p_scope text, p_hash text, p_status text, p_block_hash text)
- RETURNS void
- LANGUAGE plpgsql
- SET search_path TO ''
-AS $function$
-begin
-  update public.musegod_pending_launches set status=p_status,block_hash=p_block_hash,updated_at=(extract(epoch from clock_timestamp())*1000)::bigint where scope=p_scope and hash=p_hash;
-  if p_status='confirmed' then
-    update public.musegod_pending_launches set status='replaced',updated_at=(extract(epoch from clock_timestamp())*1000)::bigint
-    where scope=p_scope and hash<>p_hash and plan_id=(select plan_id from public.musegod_pending_launches where scope=p_scope and hash=p_hash);
-  end if;
-end $function$;
-
-REVOKE ALL ON FUNCTION public.musegod_mark_launch(p_scope text, p_hash text, p_status text, p_block_hash text) FROM PUBLIC,anon,authenticated,service_role;
-
-GRANT EXECUTE ON FUNCTION public.musegod_mark_launch(p_scope text, p_hash text, p_status text, p_block_hash text) TO service_role;
-
 CREATE OR REPLACE FUNCTION public.musegod_reserve_market_call(p_scope text, p_now bigint, p_daily integer DEFAULT 300, p_monthly integer DEFAULT 9000)
  RETURNS boolean
  LANGUAGE plpgsql

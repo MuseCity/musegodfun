@@ -165,7 +165,7 @@ test("automatic release rejects unsafe rollback before upload and rechecks befor
   let uploads=0, activations=0, safe=false;
   const flow={commit:"source",previousVersion:"baseline",currentMaster:async()=>"source",activeVersion:async()=>"baseline",assertFrozen(){},
     upload:async()=>{uploads++;return "candidate";},publishRelease:async()=>{safe=false;},createDeployment:async()=>{},status:async()=>{},
-    activate:async()=>{activations++;},verify:async()=>{},verifyRollback:async()=>{},rollbackAllowed:async()=>safe};
+    activate:async()=>{activations++;},verify:async()=>{},rollbackAllowed:async()=>safe};
   await assert.rejects(publishCandidate(flow),e=>e instanceof ReleaseFailure && e.rollback==="blocked_by_safety");
   assert.equal(uploads,0);assert.equal(activations,0);
   safe=true;await assert.rejects(publishCandidate(flow),e=>e instanceof ReleaseFailure && e.rollback==="not_needed");
@@ -193,7 +193,8 @@ test("global stock RPC failures back off for at least sixty seconds and success 
   const asset=ROBINHOOD_STOCKS.find(a=>a.issuer==="Robinhood")!;
   const service=Object.assign(Object.create(LaunchpadService.prototype),{runtime:{environment:{}},assertNetwork:async()=>{},client:{getBlockNumber:async()=>{blocks++;if(fault)throw new Error("HTTP 429");return 10n;},readContract:async({functionName}:{functionName:string})=>({symbol:asset.symbol,decimals:asset.decimals,name:asset.name,totalSupply:100n,uiMultiplier:10n**18n,newUIMultiplier:0n,effectiveAt:0n,paused:false,oraclePaused:false} as Record<string,unknown>)[functionName]}}) as LaunchpadService;
   Object.defineProperty(service,"assets",{value:[asset]});
-  const failed=await service.stocks();assert.equal(failed[0].verified,false);assert.equal(failed[0].blockNumber,"unavailable");
+  const [failed,joined]=await Promise.all([service.stocks(),service.stocks()]);
+  assert.deepEqual(joined,failed);assert.equal(failed[0].verified,false);assert.equal(failed[0].blockNumber,"unavailable");
   now+=59_999;assert.deepEqual(await service.stocks(),failed);assert.equal(blocks,1);
   now+=2;await service.stocks();assert.equal(blocks,2);
   now+=119_999;await service.stocks();assert.equal(blocks,2,"The second failure waits two minutes");

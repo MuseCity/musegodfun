@@ -34,9 +34,6 @@ function unresolved(row: Transaction) {
   return row.status === "pending" || !row.registered && (row.action === "launch" && ["success", "cancelled", "replaced"].includes(row.status) ||
     !!(row.firstBuyPayment || row.firstBuyClaim || row.action === "buyback") && ["success", "cancelled", "replaced"].includes(row.status));
 }
-function retainHistory(rows: Transaction[]) {
-  return [...rows.filter((row) => !unresolved(row)).slice(-200), ...rows.filter(unresolved)].sort((a, b) => a.at - b.at);
-}
 export function validMusegodRecovery(row: Pick<Transaction, "action" | "chainId" | "deploymentChainId" | "musegodRecovery">) {
   const metadata = row.musegodRecovery;
   if (!metadata || (row.chainId !== 4663 && !(row.chainId === 31337 && row.deploymentChainId === 4663)) ||
@@ -50,67 +47,73 @@ export function validMusegodRecovery(row: Pick<Transaction, "action" | "chainId"
       BigInt(metadata.checkedBlock) < BigInt(metadata.fromBlock)))) return false;
   return BigInt(metadata.value) < 2n ** 256n;
 }
-const key = "musegod.transactions.v1";
+// Each broadcast has its own key. A second tab can never replace the whole
+// recovery history with its own stale snapshot.
+const transactionPrefix = "musegod.transactions.v2.";
+const settledLimit = 200;
+function transactionKey({ chainId, deploymentChainId, hash }: Pick<Transaction, "chainId" | "deploymentChainId" | "hash">) {
+  const network = chainId === 31337 ? `31337.${deploymentChainId ?? 8453}` : chainId;
+  return `${transactionPrefix}${network}.${hash.toLowerCase()}`;
+}
+function readTransaction(key: string): Transaction | undefined {
+  try {
+    const row: Transaction = JSON.parse(localStorage.getItem(key) || "null");
+    if (!row || typeof row.hash !== "string" || !/^0x[0-9a-f]{64}$/i.test(row.hash) ||
+      ![8453, 31337, 4663].includes(row.chainId) ||
+      (row.deploymentChainId !== undefined && (![8453, 4663].includes(row.deploymentChainId) ||
+        (row.chainId !== 31337 && row.deploymentChainId !== row.chainId))) ||
+      typeof row.account !== "string" || !/^0x[0-9a-f]{40}$/i.test(row.account) ||
+      !["pending", "success", "failed", "cancelled", "replaced"].includes(row.status) ||
+      !["launch", "approval", "swap", "claim", "recovered", "buyback", "engine", "fee", "treasury"].includes(row.action) ||
+      !Number.isFinite(row.at) || key !== transactionKey(row)) return;
+    if (row.action === "buyback" && (typeof row.batchId !== "string" || !/^[a-zA-Z0-9-]{1,80}$/.test(row.batchId) ||
+      !["approval", "deposit", "burn"].includes(row.buybackKind ?? "") ||
+      row.chainId !== (row.buybackKind === "burn" ? 4663 : 8453))) return;
+    if (row.firstBuyPayment !== undefined) {
+      try {
+        assertFirstBuyPaymentQuote(row.firstBuyPayment, Date.now(), true);
+        const chain = row.chainId === 31337 ? row.deploymentChainId ?? 8453 : row.chainId;
+        if (row.action !== "swap" || row.firstBuyPayment.chainId !== chain || !sameAddress(row.firstBuyPayment.account, row.account))
+          throw new Error("Invalid payment transaction context");
+      } catch { delete row.firstBuyPayment; }
+    }
+    if (row.firstBuyClaim !== undefined) {
+      const claim = row.firstBuyClaim;
+      if (row.action !== "claim" || !claim || typeof claim.token !== "string" || !isAddress(claim.token, { strict: false }) ||
+        typeof claim.bundler !== "string" || !sameAddress(claim.bundler, ROBINHOOD_BUNDLER) ||
+        claim.data !== encodeFunctionData({ abi: bundlerAbi, functionName: "claim", args: [claim.token] }))
+        delete row.firstBuyClaim;
+    }
+    if (row.musegodRecovery !== undefined) {
+      if (!validMusegodRecovery(row)) delete row.musegodRecovery;
+      else if (!Number.isSafeInteger(row.nonce) || row.nonce! < 0) delete row.nonce;
+    }
+    return row;
+  } catch {
+    // Corruption in one row must not hide the others.
+    return;
+  }
+}
+function chronological(a: Transaction, b: Transaction) {
+  return a.at - b.at || transactionKey(a).localeCompare(transactionKey(b));
+}
+function readHistory() {
+  const keys = new Set<string>();
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (key?.startsWith(transactionPrefix)) keys.add(key);
+  }
+  const recovery: Transaction[] = [], settled: Transaction[] = [];
+  for (const key of keys) {
+    const row = readTransaction(key);
+    if (row) (unresolved(row) ? recovery : settled).push(row);
+  }
+  return { recovery, settled: settled.sort(chronological) };
+}
 export function transactions(): Transaction[] {
   try {
-    const data: unknown = JSON.parse(localStorage.getItem(key) || "[]");
-    return Array.isArray(data)
-      ? retainHistory(data
-          .filter(
-            (x): x is Transaction =>
-              !!x &&
-              /^0x[0-9a-f]{64}$/i.test(x.hash) &&
-              [8453, 31337, 4663].includes(x.chainId) &&
-              (x.deploymentChainId === undefined ||
-                ([8453, 4663].includes(x.deploymentChainId) &&
-                  (x.chainId === 31337 || x.deploymentChainId === x.chainId))) &&
-              /^0x[0-9a-f]{40}$/i.test(x.account) &&
-              [
-                "pending",
-                "success",
-                "failed",
-                "cancelled",
-                "replaced",
-              ].includes(x.status) &&
-              ["launch", "approval", "swap", "claim", "recovered", "buyback", "engine", "fee", "treasury"].includes(
-                x.action,
-              ) &&
-              (x.action !== "buyback" || (
-                typeof x.batchId === "string" &&
-                /^[a-zA-Z0-9-]{1,80}$/.test(x.batchId) &&
-                ["approval", "deposit", "burn"].includes(x.buybackKind) &&
-                x.chainId === (x.buybackKind === "burn" ? 4663 : 8453)
-              )) &&
-              Number.isFinite(x.at),
-          )
-          .map((row) => {
-            row = { ...row };
-            if (row.firstBuyPayment !== undefined) {
-              try {
-                assertFirstBuyPaymentQuote(row.firstBuyPayment, Date.now(), true);
-                const chain = row.chainId === 31337 ? row.deploymentChainId ?? 8453 : row.chainId;
-                if (row.action !== "swap" || row.firstBuyPayment.chainId !== chain || !sameAddress(row.firstBuyPayment.account, row.account))
-                  throw new Error("Invalid payment transaction context");
-              } catch { delete row.firstBuyPayment; }
-            }
-            if (row.firstBuyClaim !== undefined) {
-              const claim = row.firstBuyClaim;
-              if (row.action !== "claim" || !claim || typeof claim.token !== "string" || !isAddress(claim.token, { strict: false }) ||
-                typeof claim.bundler !== "string" || !sameAddress(claim.bundler, ROBINHOOD_BUNDLER) ||
-                claim.data !== encodeFunctionData({ abi: bundlerAbi, functionName: "claim", args: [claim.token] }))
-                delete row.firstBuyClaim;
-            }
-            if (row.musegodRecovery === undefined) return row;
-            if (!validMusegodRecovery(row)) {
-              const { musegodRecovery: _ignored, ...legacy } = row;
-              return legacy;
-            }
-            // Preserve old transaction rows; malformed recovery fields cannot
-            // authorize scans or turn a guessed nonce into an identity proof.
-            return Number.isSafeInteger(row.nonce) && row.nonce! >= 0 ? row : { ...row, nonce: undefined };
-          })
-          )
-      : [];
+    const { recovery, settled } = readHistory();
+    return [...settled.slice(-settledLimit), ...recovery].sort(chronological);
   } catch {
     return [];
   }
@@ -129,20 +132,21 @@ export function isUnresolvedFirstBuyClaim(row: Transaction, token: Address, acco
     (row.status === "pending" || (!row.registered && (row.status === "cancelled" || row.status === "replaced")));
 }
 export function assertTransactionStorage() {
-  localStorage.setItem(key, JSON.stringify(transactions()));
+  const probe = "musegod.transactions.probe";
+  localStorage.setItem(probe, "1");
+  localStorage.removeItem(probe);
 }
 export function saveTransaction(tx: Transaction) {
-  const rows = transactions().filter(
-    (t) => !(t.hash === tx.hash && t.chainId === tx.chainId &&
-      (t.chainId !== 31337 || (t.deploymentChainId ?? 8453) === (tx.deploymentChainId ?? 8453))),
-  );
-  // Settled history is bounded; unresolved broadcasts and registration recovery
-  // remain intact regardless of how many other drafts the user completes.
-  rows.push(tx);
-  localStorage.setItem(
-    key,
-    JSON.stringify(retainHistory(rows)),
-  );
+  localStorage.setItem(transactionKey(tx), JSON.stringify(tx));
+  if (!unresolved(tx) && localStorage.length > settledLimit) {
+    // Prune only settled keys. Recheck each candidate because another tab
+    // may have re-opened it for recovery since the scan.
+    for (const row of readHistory().settled.slice(0, -settledLimit)) {
+      const key = transactionKey(row);
+      const current = readTransaction(key);
+      if (current && current.at === row.at && !unresolved(current)) localStorage.removeItem(key);
+    }
+  }
   window.dispatchEvent(new Event("musegod:transactions"));
 }
 export function updateTransaction(
@@ -151,10 +155,7 @@ export function updateTransaction(
   patch: Partial<Transaction>,
   deploymentChainId?: 8453 | 4663,
 ) {
-  const tx = transactions().find(
-    (t) => t.hash === hash && t.chainId === chainId &&
-      (chainId !== 31337 || (t.deploymentChainId ?? 8453) === (deploymentChainId ?? 8453)),
-  );
+  const tx = readTransaction(transactionKey({ hash, chainId, deploymentChainId }));
   if (tx) saveTransaction({ ...tx, ...patch });
 }
 export function applyBuybackRecovery(batch: BuybackBatch, kind: BuybackStepKind, submittedHash: Hash) {

@@ -1,3 +1,4 @@
+import { transactionStorage } from "./transaction-storage";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { encodeFunctionData, erc20Abi, hashTypedData, toHex, type Hash } from "viem";
@@ -94,7 +95,7 @@ test("buyback pending and replacement records retain batch linkage across browse
   const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const values = new Map<string, string>();
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value) } });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: transactionStorage(values) });
   Object.defineProperty(globalThis, "window", { configurable: true, value: new EventTarget() });
   try {
     const sourceHash = `0x${"a".repeat(64)}` as Hash;

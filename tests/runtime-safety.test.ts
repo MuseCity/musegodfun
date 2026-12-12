@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync,rmSync,mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { once } from "node:events";
+import { createApp } from "../server/app";
 import { Store } from "../server/store";
 import { clientBucket,expensiveRoute,IngressLimiter,INGRESS_CLASSES,PreviewQueue,RiskChallenge } from "../server/abuse";
 const SOURCE_CONCURRENCY = INGRESS_CLASSES.read.perSource;
@@ -101,8 +103,52 @@ test("release treats NFT_MODE_ENABLED as a signing-affecting flag with exact tru
 });
 test("an incompatible rollback baseline prevents upload and activation",async()=>{
   let active="previous";const activations:string[]=[];
-  await assert.rejects(publishCandidate({commit:"source",previousVersion:"previous",currentMaster:async()=>"source",activeVersion:async()=>active,assertFrozen(){},upload:async()=>"candidate",publishRelease:async()=>{},createDeployment:async()=>{},status:async()=>{},activate:async version=>{active=version;activations.push(version);},verify:async()=>{throw new Error("smoke failed");},verifyRollback:async()=>{},rollbackAllowed:async()=>false}),error=>error instanceof ReleaseFailure && error.rollback==="blocked_by_safety");
+  await assert.rejects(publishCandidate({commit:"source",previousVersion:"previous",currentMaster:async()=>"source",activeVersion:async()=>active,assertFrozen(){},upload:async()=>"candidate",publishRelease:async()=>{},createDeployment:async()=>{},status:async()=>{},activate:async version=>{active=version;activations.push(version);},verify:async()=>{throw new Error("smoke failed");},rollbackAllowed:async()=>false}),error=>error instanceof ReleaseFailure && error.rollback==="blocked_by_safety");
   assert.deepEqual(activations,[]);
+});
+
+test("prepare denies late renewal failure before publishing or caching the result", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "musegod-lease-"));
+  const runtime = runtimeFromEnv(4663, {
+    NODE_ENV: "test", CHAIN_MODE: "fork", FORK_CHAIN_ID: "4663",
+    DATA_DIR: directory, PLATFORM_TREASURY: "0x" + "1".repeat(40),
+  });
+  const { service, app } = createApp(undefined, "loopback", runtime);
+  const server = app.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await service.store.close();
+    rmSync(directory, { recursive: true });
+  });
+  await once(server, "listening");
+  const events: string[] = [];
+  let renew!: () => void;
+  const original = globalThis.setInterval;
+  t.mock.method(globalThis, "setInterval", (callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 60_000) renew = callback;
+    return original(callback, ms, ...args);
+  });
+  t.mock.method(service, "config", async () => runtime.config);
+  let acquired = false;
+  t.mock.method(service.store, "reservePrepareSlot", async () => {
+    if (!acquired) return acquired = true;
+    await new Promise(resolve => setImmediate(resolve));
+    events.push("renewal denied");
+    return false;
+  });
+  t.mock.method(service as any, "prepare", async () => {
+    renew();
+    await Promise.resolve();
+    events.push("plan ready");
+    return { simulated: true };
+  });
+  const response = await fetch("http://127.0.0.1:" + (server.address() as import("node:net").AddressInfo).port + "/api/launch/prepare", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("Retry-After"), "2");
+  assert.equal((await response.json()).code, "CAPACITY_LIMITED");
+  assert.deepEqual(events, ["plan ready", "renewal denied"]);
 });
 
 test("prepare leases bound both chain runtimes and renew live work",()=>{
@@ -143,7 +189,11 @@ test("token cursor pages have stable ties and recovery queues skip finalized and
     assert.equal(first.length,50);assert.equal(rest.length,5);assert.equal(new Set([...first,...rest].map(token=>token.address)).size,55);
     const hashes=[1,2,3].map(i=>`0x${String(i).padStart(64,"0")}` as Hex);
     for(const hash of hashes){store.savePlan({id:hash,creator:"creator",data:"0x1234",preparedAt:1} as unknown as LaunchPlan);store.trackLaunch(hash,hash);}
-    store.deferLaunch(hashes[0],1000);store.launchStatus(hashes[1],"confirmed","block");store.finalizeLaunch(hashes[1]);
+    const blockHash = `0x${"e".repeat(64)}` as Hex;
+    const token = { ...store.tokenByTxHash(hashes[1])!, blockHash };
+    store.deferLaunch(hashes[0],1000);
+    store.launchStatus(hashes[1],"confirmed",blockHash,{planId:hashes[1],token});
+    store.finalizeLaunch(hashes[1],blockHash);
     assert.deepEqual(store.pendingLaunches(999).map(row=>row.hash),[hashes[2]]);
     assert.equal(store.pendingLaunchCount(),2,"deferred pending entries count toward queue admission");
     assert.equal(store.pendingLaunches(1001).find(row=>row.hash===hashes[0])?.attempts,1);

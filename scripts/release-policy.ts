@@ -28,14 +28,12 @@ export function assertCandidateRuntimeBindings(bindings: { name: string; type: s
 }
 
 export function assertLaunchRuntime(runtime: { curvePolicy?: string; launchGuard?: string | null; launchLockAvailable?: boolean },
-  vars: Record<string, string>, required = true, chainId: 8453 | 4663 = 4663): void {
+  vars: Record<string, string>, chainId: 8453 | 4663 = 4663): void {
   const firstBuyGuard = chainId === 8453 ? vars.BASE_FIRST_BUY_GUARD_ADDRESS
     : vars.ROBINHOOD_FIRST_BUY_GUARD_ADDRESS ?? vars.FIRST_BUY_GUARD_ADDRESS;
   const fallbackGuard = chainId === 8453 ? vars.BASE_LAUNCH_GUARD_ADDRESS
     : vars.ROBINHOOD_LAUNCH_GUARD_ADDRESS ?? vars.LAUNCH_GUARD_ADDRESS;
   const expectedGuard = firstBuyGuard || fallbackGuard || null;
-  // Older rollback versions can predate the curve handshake and guard support.
-  if (!required && !expectedGuard) return;
   if (runtime.curvePolicy !== CURVE_POLICY || (expectedGuard
     ? runtime.launchGuard?.toLowerCase() !== expectedGuard.toLowerCase()
     : runtime.launchGuard !== null) || (firstBuyGuard && runtime.launchLockAvailable !== true))
@@ -122,11 +120,10 @@ export interface ReleaseLifecycle {
   status(state: "in_progress" | "success" | "failure" | "inactive", description: string): Promise<void>;
   activate(version: string): Promise<void>;
   verify(candidate: string): Promise<void>;
-  verifyRollback(previous: string): Promise<void>;
   rollbackAllowed?(previous: string): Promise<boolean>;
 }
 
-export type RollbackStatus = "not_needed" | "verified" | "failed" | "external_change" | "blocked_by_safety";
+export type RollbackStatus = "not_needed" | "manual_required" | "inspection_failed" | "external_change" | "blocked_by_safety";
 
 export class ReleaseFailure extends Error {
   constructor(public readonly rollback: RollbackStatus, cause: unknown, public readonly rollbackError?: unknown) {
@@ -155,7 +152,6 @@ export async function publishCandidate(flow: ReleaseLifecycle): Promise<"success
     deploymentCreated = true;
     await flow.status("in_progress", "Immutable build published; activating Worker candidate");
     flow.assertFrozen();
-    if (await flow.activeVersion() !== flow.previousVersion) throw new Error("Active Worker changed since the rollback point was captured");
     // Recheck immediately before activation, including pushes that arrived during publication/status IO.
     if (await flow.currentMaster() !== flow.commit) {
       await flow.status("inactive", "Skipped: master advanced before activation; production unchanged");
@@ -163,36 +159,36 @@ export async function publishCandidate(flow: ReleaseLifecycle): Promise<"success
     }
     if (flow.rollbackAllowed && !await flow.rollbackAllowed(flow.previousVersion))
       throw new Error("The compatible rollback baseline is no longer safe; candidate activation was cancelled.");
+    if (await flow.activeVersion() !== flow.previousVersion) throw new Error("Active Worker changed since the rollback point was captured");
     activationAttempted = true;
     await flow.activate(candidate);
     if (await flow.activeVersion() !== candidate) throw new Error("Candidate is not the single active Worker version");
     await flow.verify(candidate);
+    if (await flow.activeVersion() !== candidate) throw new Error("Active Worker changed during verification");
     await flow.status("success", "Both origins match the immutable build; readiness and runtime config passed");
     return "success";
   } catch (cause) {
     let rollback: RollbackStatus = "not_needed", rollbackError: unknown;
+    // Wrangler deploys unconditionally. A second deployment after observing a
+    // failure can replace a concurrent operator's version, even after a fresh read.
+    let observed: string | undefined;
     if (activationAttempted) {
       try {
-        const active = await flow.activeVersion();
-        if (active === candidate && flow.rollbackAllowed && !await flow.rollbackAllowed(flow.previousVersion)) {
-          rollback = "blocked_by_safety";
-        } else if (active === candidate) {
-          await flow.activate(flow.previousVersion);
-          if (await flow.activeVersion() !== flow.previousVersion) throw new Error("Rollback version is not active at 100%");
-          await flow.verifyRollback(flow.previousVersion);
-          rollback = "verified";
-        } else if (active !== flow.previousVersion) {
-          // Do not overwrite an unrelated manual/external deployment.
-          rollback = "external_change";
+        observed = await flow.activeVersion();
+        if (observed === candidate) {
+          const safe = !flow.rollbackAllowed || await flow.rollbackAllowed(flow.previousVersion);
+          observed = await flow.activeVersion();
+          if (observed === candidate) rollback = safe ? "manual_required" : "blocked_by_safety";
         }
+        if (observed !== candidate && observed !== flow.previousVersion) rollback = "external_change";
       } catch (error) {
-        rollback = "failed";
+        rollback = "inspection_failed";
         rollbackError = error;
       }
     }
     if (deploymentCreated) {
       try {
-        await flow.status("failure", `Release failed; rollback=${rollback}; previous=${flow.previousVersion}`);
+        await flow.status("failure", `rollback=${rollback} previous=${flow.previousVersion} observed=${observed ?? "unknown"}`);
       } catch (error) {
         rollbackError = rollbackError ?? error;
       }

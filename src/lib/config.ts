@@ -163,6 +163,7 @@ export type TokenRecord = {
   poolId: `0x${string}`;
   transactionHash: `0x${string}` | null;
   blockNumber: string | null;
+  blockHash?: `0x${string}`;
   createdAt: number;
   openingCap: string;
   // Absent on historical launches, whose openingCap remains in paired units.

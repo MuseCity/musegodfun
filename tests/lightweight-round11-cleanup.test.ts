@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Store } from "../server/store";
@@ -10,7 +10,7 @@ import { BaseFeeQuoteReader } from "../server/base-buyback";
 import { checkFunctionalSmoke } from "../scripts/release";
 import { ADMITTED_BASE_ASSET_COUNT } from "../src/lib/config";
 
-test("REL-1: a source-locked pre-summary rollback skips only aggregate counters, retaining both chains' existing smoke", async t => {
+test("release checks both chains and requires the aggregate endpoint", async t => {
   const paths: string[] = [];let failedPath:string|undefined;
   t.mock.method(globalThis,"fetch",async (url:string) => {
     const path=new URL(url).pathname;paths.push(path);
@@ -21,14 +21,13 @@ test("REL-1: a source-locked pre-summary rollback skips only aggregate counters,
     if(path.endsWith("/tokens"))return Response.json({items:[]});
     return new Response(null,{status:404});
   });
-  await (checkFunctionalSmoke as (...args:any[])=>Promise<unknown>)("https://release.test",true,false);
+  await assert.rejects(checkFunctionalSmoke("https://release.test"),/HTTP 404/);
   assert(paths.some(path=>path.includes("/8453/buyback/engine")));
   assert(paths.some(path=>path.includes("/4663/buyback/engine")));
   assert(paths.some(path=>path.includes("/4663/stocks")));
-  assert(!paths.some(path=>path.endsWith("/buyback/summary")));
-  await assert.rejects(checkFunctionalSmoke("https://release.test"),/HTTP 404/);
+  assert(paths.some(path=>path.endsWith("/buyback/summary")));
   for (failedPath of ["/api/chains/4663/stocks","/api/chains/4663/buyback/engine","/api/chains/8453/buyback/engine"])
-    await assert.rejects((checkFunctionalSmoke as (...args:any[])=>Promise<unknown>)("https://release.test",true,false),/HTTP 503/);
+    await assert.rejects(checkFunctionalSmoke("https://release.test"),/HTTP 503/);
 });
 test("normal SQLite startup omits removed ledger schemas and backups tolerate their absence",()=>{
   const directory=mkdtempSync(join(tmpdir(),"round11-new-store-"));const store=new Store(directory,31337);
@@ -39,30 +38,39 @@ test("normal SQLite startup omits removed ledger schemas and backups tolerate th
     assert(!Object.keys(backup.tables).some(name=>/^(vault|custody)_ledger_/.test(name)));
   }finally{store.close();rmSync(directory,{recursive:true,force:true});}
 });
-test("existing historical ledger rows survive startup, backup and explicit empty-target restore",()=>{
+test("SQLite backup and restore carry active batches and leave unrelated tables alone",()=>{
   const directory=mkdtempSync(join(tmpdir(),"round11-old-store-")),restoreDirectory=mkdtempSync(join(tmpdir(),"round11-restored-"));
   let store=new Store(directory,31337);const restore=new Store(restoreDirectory,31337);
   try {
-    store.db.exec("CREATE TABLE IF NOT EXISTS vault_ledger_state(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL,payload TEXT NOT NULL)");
-    store.db.prepare("INSERT INTO vault_ledger_state VALUES(1,7,?)").run('{"historical":"unchanged"}');
+    store.db.exec("CREATE TABLE vault_ledger_state(id INTEGER PRIMARY KEY); INSERT INTO vault_ledger_state VALUES(7)");
+    const batch={id:"active-example",status:"pending"};
+    store.saveBuybackBatch(batch);
     store.close();store=new Store(directory,31337);
-    const before=store.db.prepare("SELECT * FROM vault_ledger_state").all();restore.restore(store.backup());
-    assert.deepEqual(restore.db.prepare("SELECT * FROM vault_ledger_state").all(),before);
-    assert.deepEqual(store.db.prepare("SELECT * FROM vault_ledger_state").all(),before);
-    assert.throws(()=>restore.restore(store.backup()),/not empty/);
+    const backup=store.backup() as {tables:Record<string,unknown>};
+    assert(!Object.hasOwn(backup.tables,"vault_ledger_state"));
+    backup.tables.vault_ledger_state=[{id:7}];
+    restore.restore(backup);
+    assert.deepEqual(restore.getBuybackBatch(batch.id),batch);
+    assert.equal(restore.db.prepare("SELECT 1 FROM sqlite_master WHERE name='vault_ledger_state'").get(),undefined);
+    assert.equal(store.db.prepare("SELECT id FROM vault_ledger_state").get()?.id,7);
+    assert.throws(()=>restore.restore(backup),/not empty/);
   }finally{store.close();restore.close();rmSync(directory,{recursive:true,force:true});rmSync(restoreDirectory,{recursive:true,force:true});}
 });
-test("Supabase health requires active storage while omitted legacy ledger tables remain optional",async t=>{
+test("Supabase health queries active tables only",async t=>{
   const paths:string[]=[];t.mock.method(globalThis,"fetch",async(url:string)=>{
     const path=new URL(url).pathname;paths.push(path);return /ledger/.test(path)?new Response(null,{status:404}):Response.json([]);
   });
   await new SupabaseStore("https://fixture.supabase.co","test-only","verify-round11").health();
   assert.equal(paths.length,3);assert(!paths.some(path=>/ledger/.test(path)));
 });
-test("database verification no longer probes or mutates retired custody tables",()=>{
-  const source=readFileSync(new URL("../scripts/verify-database.ts",import.meta.url),"utf8");
-  assert(!source.includes("musegod_custody_ledger_${table}"));
-  assert(!source.includes('"custody_ledger_events",\n      "custody_ledger_blocks"'));
+test("fresh migrations and database verification exclude retired ledger tables and RPCs",()=>{
+  const migrations=new URL("../supabase/migrations/",import.meta.url);
+  const files=readdirSync(migrations).filter(name=>name.endsWith(".sql")).map(name=>new URL(name,migrations));
+  files.push(new URL("../scripts/verify-database.ts",import.meta.url));
+  for(const file of files){
+    const sql=readFileSync(file,"utf8").replace(/^DROP FUNCTION IF EXISTS public\.musegod_commit_(?:vault|custody)_ledger\(text,jsonb\);$/gm,"");
+    assert.doesNotMatch(sql,/_ledger/i,file.pathname);
+  }
 });
 test("the display reader has no unused graph accessor or hardcoded pause claim",()=>{
   assert.equal("graph" in BaseFeeQuoteReader.prototype,false);

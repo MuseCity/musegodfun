@@ -49,7 +49,7 @@ test("exhausted candidate metadata propagation leaves the unique upload unpublis
     upload: async () => { operations.push("upload"); return (await reads.read()).id; },
     publishRelease: async () => { operations.push("release"); }, createDeployment: async () => { operations.push("deployment"); },
     status: async () => { operations.push("status"); }, activate: async () => { operations.push("activate"); },
-    verify: async () => { operations.push("verify"); }, verifyRollback: async () => { operations.push("rollback"); },
+    verify: async () => { operations.push("verify"); },
   }), /HTTP 404/);
   assert.deepEqual(operations, ["upload"]);
   assert.equal(reads.requests.length, 3);
@@ -94,7 +94,6 @@ test("candidate metadata propagation never uploads again or activates before the
     status: async state => { operations.push(state); },
     activate: async version => { assert.equal(version, candidate); active = version; operations.push("activate"); },
     verify: async version => { assert.equal(version, candidate); operations.push("verify"); },
-    verifyRollback: async () => { assert.fail("unexpected rollback"); },
   }), "success");
   assert.deepEqual(operations, ["upload", "release", "deployment", "in_progress", "activate", "verify", "success"]);
   assert.equal(reads.requests.length, 2);
@@ -153,9 +152,9 @@ test("an external activation during verification terminates immediately without 
   assert.deepEqual(c.waits, []);
 });
 
-test("a persistent failure after the bounded CI retries still uses the existing verified rollback path", async () => {
+test("exhausted CI retries report manual recovery without another activation", async () => {
   const c = checks(), states: string[] = [], activations: string[] = [];
-  let active = previous, rollbackChecked = false;
+  let active = previous;
   c.activeVersion = async () => active;
   c.verifyOrigin = async origin => { c.visited.push(origin); throw new Error("persistent CSS 404"); };
   const commit = "a".repeat(40);
@@ -165,11 +164,9 @@ test("a persistent failure after the bounded CI retries still uses the existing 
     status: async state => { states.push(state); },
     activate: async version => { active = version; activations.push(version); },
     verify: version => verifyProductionCandidate(version, c),
-    verifyRollback: async version => { assert.equal(version, previous); rollbackChecked = true; },
-  }), error => error instanceof ReleaseFailure && error.rollback === "verified");
-  assert.equal(active, previous);
-  assert.equal(rollbackChecked, true);
-  assert.deepEqual(activations, [candidate, previous]);
+  }), error => error instanceof ReleaseFailure && error.rollback === "manual_required");
+  assert.equal(active, candidate);
+  assert.deepEqual(activations, [candidate]);
   assert.deepEqual(states, ["in_progress", "failure"]);
   assert.deepEqual(c.waits, [60_000, 60_000]);
 });

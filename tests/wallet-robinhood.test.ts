@@ -1,3 +1,4 @@
+import { transactionStorage } from "./transaction-storage";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createWalletClient, custom, toHex, encodeFunctionData, erc20Abi, type Hash } from "viem";
@@ -71,10 +72,7 @@ test("Robinhood actions persist while Base and Robinhood forks keep separate rec
   const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const values = new Map<string, string>();
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => values.set(key, value),
-  } });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: transactionStorage(values) });
   Object.defineProperty(globalThis, "window", { configurable: true, value: new EventTarget() });
   try {
     for (const [index, action] of (["launch", "approval", "swap", "claim"] as const).entries()) {
@@ -84,7 +82,7 @@ test("Robinhood actions persist while Base and Robinhood forks keep separate rec
     assert.equal(transactions().length, 4);
     assert(transactions().every((record) => transactionMatchesConfig(record, robinhood)));
     const legacyFork: Transaction = { hash: `0x${"b".repeat(64)}`, chainId: 31337, account, action: "launch", status: "pending", at: 5 };
-    const robinhoodFork: Transaction = { ...legacyFork, hash: `0x${"c".repeat(64)}`, deploymentChainId: 4663, at: 6 };
+    const robinhoodFork: Transaction = { ...legacyFork, deploymentChainId: 4663, at: 6 };
     saveTransaction(legacyFork);
     saveTransaction(robinhoodFork);
     assert.equal(transactions().length, 6);

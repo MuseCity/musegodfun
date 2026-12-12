@@ -10,21 +10,13 @@ import { TokenUniqueConflict, type LaunchPlan, type TokenUniqueKind } from "../s
 import { FEE_POLICY } from "../src/lib/fee-policy";
 import type { PostKeyRecord, PostRecord } from "../server/post-store";
 import { BASE_BUYBACK_PROTOCOL, BASE_BUYBACK_VAULT, BASE_BUYBACK_RH_WETH, BASE_BUYBACK_WETH, type BaseFeeBatch } from "../src/lib/base-buyback";
-/** Disposable scopes only; the legacy probes use invalid commits and cannot mutate financial rows. */
-export async function assertNativeAuditDatabaseMigration(store: SupabaseStore, url: string, key: string) {
+
+export async function assertNativeAuditDatabaseMigration(store: SupabaseStore) {
   if (!/^verify-[a-z0-9-]+$/.test(store.scope)) throw new Error("Audit migration verification requires an isolated verify scope");
   const row = { id: `internal_native_migration_probe:${randomUUID()}`, protocol: "internal_native_migration_probe_v1", through: "0" };
   assert.equal(await store.compareAndSetBuybackAudit(row, null), true, "Native audit CAS RPC is absent or cannot commit");
   assert.equal(await store.compareAndSetBuybackAudit(row, null), false, "Native audit CAS must reject a stale expectation");
   await store.request(`musegod_buyback_batches?scope=eq.${store.scope}&id=eq.${encodeURIComponent(row.id)}`, "DELETE");
-  for (const kind of ["vault", "custody"]) {
-    const response = await fetch(`${url}/rest/v1/rpc/musegod_commit_${kind}_ledger_unbounded`, { method: "POST", redirect: "manual",
-      headers: { apikey: key, ...(key.startsWith("eyJ") ? { Authorization: `Bearer ${key}` } : {}), "Content-Type": "application/json" },
-      body: JSON.stringify({ p_scope: store.scope, p_commit: {} }), signal: AbortSignal.timeout(15000) });
-    const error = await response.json().catch(() => null);
-    if (response.status !== 404 || error?.code !== "PGRST202")
-      throw new Error("Legacy unbounded ledger RPC remains exposed or its absence could not be verified");
-  }
 }
 
 /** All mutations stay inside a disposable verification scope; no live token, credential or shared upload budget is touched. */
@@ -75,7 +67,7 @@ try {
   await store.health();
   await store.request(`musegod_buyback_batches?scope=eq.${scope}&select=sequence&limit=0`);
   connected = true;
-  await assertNativeAuditDatabaseMigration(store, process.env.SUPABASE_URL || "", process.env.SUPABASE_SECRET_KEY || "");
+  await assertNativeAuditDatabaseMigration(store);
   const postsFixture = await assertTokenPostsDatabaseMigration(store);
   const now = Date.now();
   const reserved = await Promise.all(
@@ -110,7 +102,7 @@ try {
   };
   const hash = `0x${"3".repeat(64)}` as const;
   const replacedHash = `0x${"4".repeat(64)}` as const;
-  const blockHash = `0x${"5".repeat(64)}`;
+  const blockHash = `0x${"5".repeat(64)}` as const;
   await store.savePlanIfAbsent(plan);
   await store.savePlanIfAbsent({ ...plan, gas: "1" });
   assert.deepEqual(await connect(scope).findPlan(plan.creator, plan.data), plan, "An existing plan is never replaced by savePlanIfAbsent");
@@ -122,10 +114,10 @@ try {
   assert.equal((await connect(scope).pendingLaunches()).length, 2);
   const token: TokenRecord = {
     ...plan.draft, openingCap: plan.draft.openingCap!, address: plan.tokenAddress, creator: plan.creator,
-    poolId: plan.poolId, transactionHash: hash, blockNumber: "1", createdAt: now, mode: "base",
+    poolId: plan.poolId, transactionHash: hash, blockNumber: "1", blockHash, createdAt: now, mode: "base",
     feePolicy: plan.feePolicy, feeTreasury: plan.feeTreasury,
   };
-  await store.saveToken({ ...token, openingValuationUnverified: true });
+  await store.launchStatus(hash, "confirmed", blockHash, {planId: plan.id, token: { ...token, openingValuationUnverified: true }});
   await store.saveToken(token);
   assert.equal((await connect(scope).tokens()).length, 1);
   assert.equal((await connect(scope).tokenByTxHash(hash))?.openingValuationUnverified, true, "A token record is written once");
@@ -186,7 +178,7 @@ try {
   assert.equal((await connect(scope).token(second.address))?.nftVerification?.status, "unverified", "The refused compare-and-swap changed nothing");
   await store.saveToken(nftCoin(12, { transactionHash: `0x${"f".repeat(64)}`, nftVerification: { status: "rejected", reason: "already_launched" } }));
   assert.equal((await connect(scope).token(STOCKS[12].address))?.nftVerification?.reason, "already_launched", "Rejected and unverified coins for the NFT are allowed");
-  await store.launchStatus(hash, "confirmed", blockHash);
+  await store.launchStatus(hash, "confirmed", blockHash, {planId: plan.id, token});
   const queue = await connect(scope).pendingLaunches();
   assert.equal(queue.length, 1, "Replacement must leave the active queue");
   assert.equal(queue[0].status, "confirmed");
@@ -232,8 +224,7 @@ try {
   assert.notEqual((await restore.postAction({ action: "keyGet", token: postsFixture.token, id: postsFixture.keyId })).key?.revokedAt, null, "Restored post API keys never regain bearer authority");
   assert.equal((await restore.postAction({ action: "postsList", token: postsFixture.token, limit: 20 })).posts?.length, 0, "Deleted post tombstones survive restore");
   const historicalBackup: Record<string, unknown> = { ...backup, version: 1 };
-  for (const field of ["buyback_batches", "runtime_controls", "vault_ledger_state", "vault_ledger_blocks", "vault_ledger_events",
-    "custody_ledger_state", "custody_ledger_blocks", "custody_ledger_events", "post_api_keys", "posts", "post_media", "post_rates", "post_global_rates"]) delete historicalBackup[field];
+  for (const field of ["buyback_batches", "runtime_controls", "post_api_keys", "posts", "post_media", "post_rates", "post_global_rates"]) delete historicalBackup[field];
   await legacy.restore(historicalBackup);
   assert.deepEqual(await legacy.token(token.address), token, "Historical version-1 backups remain readable");
   assert.deepEqual(await legacy.listBuybackBatches(), [], "Absent legacy batch field restores as empty");
@@ -260,7 +251,6 @@ try {
         checks: [
           "health",
           "native internal-audit CAS RPC exists and rejects stale expectations",
-          "legacy unbounded ledger RPCs are absent from the server Data API",
           "atomic concurrent quota",
           "quota survives reconnect",
           "snapshot readback",
@@ -282,7 +272,6 @@ try {
           "buyback batch amounts and receipt history survive reconnect and upsert",
           "buyback batch scope isolation and 24-hour cleanup retention",
           "version-3 backup preserves runtime control revision and transaction history",
-          "legacy ledger data is preserved by the unchanged database backup / restore functions",
           "unknown Base source submission nonce, original hash, gas and replacement evidence survive backup restore",
           "source batch keyset pages preserve independent historical rows",
           "version-1 backup without buyback batches restores successfully",

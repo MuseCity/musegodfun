@@ -12,7 +12,7 @@ import { restorePrepared, serializePrepared, type LaunchPlan } from "../src/lib/
 import { buildLaunch } from "../src/lib/protocol";
 import { BASE_AUTOMATION_FEE_POLICY, ENGINE_FEE_POLICY, FEE_POLICY } from "../src/lib/fee-policy";
 import { minimumOutput } from "../src/lib/validation";
-import { syntheticOpeningValuation } from "./fixtures";
+import { syntheticOpeningValuation, syntheticToken } from "./fixtures";
 import { ENGINE_MANIFEST } from "../server/launch-policy-registry";
 import { activatedEngineManifest } from "./engine-manifest-fixture";
 import { OPENING_CAP_USD, openingCapInQuote, type HistoricalOpeningValuation } from "../src/lib/opening-valuation";
@@ -577,6 +577,159 @@ test("guard receipt recovery survives restart, expiry and disabled signing; reor
   } finally { store.close(); rmSync(directory, { recursive: true }); }
 });
 
+const replacement = `0x${"cc".repeat(32)}` as Hex;
+const replacementBlock = `0x${"dd".repeat(32)}` as Hex;
+
+async function replacementFixture(t: test.TestContext) {
+  const { plan, tx, receipt, poolKey } = fixture();
+  const directory = mkdtempSync(join(tmpdir(), "launch-replacement-")), store = new Store(directory, 31337);
+  t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
+  store.savePlan(plan);
+  const chain = { canonical: hash, head: 11n, finalized: 0n, finalHash: replacementBlock, earlierBlock: blockHash as Hex | null, nextHeight: 10n };
+  const service = Object.assign(Object.create(LaunchpadService.prototype), {
+    runtime: { config: { mode: "fork", chainId: 31337, deploymentChainId: 4663, writesEnabled: false } },
+    store, assertNetwork: async () => {},
+    client: {
+      getTransaction: async ({ hash: h }: { hash: Hex }) => ({ ...tx, hash: h }),
+      getTransactionReceipt: async ({ hash: h }: { hash: Hex }) => {
+        if (chain.canonical !== h) throw new Error("No receipt for orphan");
+        return { ...receipt, transactionHash: h, blockHash: h === hash ? blockHash : replacementBlock,
+          blockNumber: h === hash ? 10n : chain.nextHeight };
+      },
+      getBlockNumber: async () => chain.head,
+      getBlock: async ({ blockNumber, blockTag }: { blockNumber?: bigint; blockTag?: string }) =>
+        blockTag === "finalized" ? { number: chain.finalized, hash: chain.finalHash } :
+          { hash: blockNumber === 10n ? chain.earlierBlock : replacementBlock, timestamp: BigInt(plan.firstBuy!.deadline - 1) },
+    },
+    sdk: { getMulticurvePool: async () => ({ getState: async () => ({ status: 2, numeraire: quote.address, poolKey }) }) },
+  }) as LaunchpadService;
+  await service.trackLaunch(hash, plan.id);
+  await service.trackLaunch(replacement, plan.id);
+  store.deferLaunch(replacement, Date.now() + 300_000);
+  await service.register(hash);
+  assert.equal(store.launchAnchor(replacement)?.status, "replaced");
+  chain.canonical = replacement;
+  chain.earlierBlock = replacementBlock;
+  return { chain, service, store, plan };
+}
+
+for (const first of ["reconcile", "register"] as const) {
+  test(`a replacement after a launch reorg converges with ${first} first, then withstands stale reads after finality`, async t => {
+    const { chain, service, store } = await replacementFixture(t);
+    if (first === "reconcile") {
+      await service.reconcile();
+      assert.equal(store.token(token), null);
+      assert.deepEqual(store.pendingLaunches().map(row => [row.hash,row.attempts]), [[replacement,0]]);
+      await service.reconcile();
+    } else {
+      const result = await service.register(replacement);
+      assert.deepEqual(result, store.token(token), "the response must be the committed row");
+    }
+    assert.equal(store.token(token)?.transactionHash, replacement);
+    assert.equal(store.launchAnchor(replacement)?.blockHash, replacementBlock);
+    assert.equal(store.launchAnchor(replacement)?.status, "confirmed");
+    assert.equal(store.launchAnchor(hash)?.status, "replaced");
+    store.finalizeLaunch(replacement, blockHash);
+    assert.equal(store.launchAnchor(replacement)?.finalized, false, "stale anchor cannot finalize a newer receipt");
+    chain.finalized = 10n;
+    await service.reconcile();
+    assert.equal(store.launchAnchor(replacement)?.finalized, true);
+    assert.deepEqual(store.pendingLaunches(Number.MAX_SAFE_INTEGER), []);
+    chain.canonical = hash; chain.earlierBlock = blockHash;
+    await assert.rejects(service.register(hash), /another registration/);
+    assert.throws(() => store.launchStatus(replacement, "pending", replacementBlock), /changed/);
+    assert.throws(() => store.launchStatus(replacement, "failed"), /changed/);
+    assert.equal(store.token(token)?.transactionHash, replacement);
+  });
+}
+
+test("an unavailable head, missing hash, canonical prior block, or different plan cannot evict a registered launch", async t => {
+  const { chain, service, store, plan } = await replacementFixture(t);
+  chain.head = 9n;
+  await service.reconcile();
+  assert.equal(store.token(token)?.transactionHash, hash);
+  chain.head = 12n; chain.nextHeight = 11n;
+  chain.earlierBlock = null;
+  await assert.rejects(service.register(replacement), /not been proven orphaned/);
+  chain.earlierBlock = blockHash;
+  await assert.rejects(service.register(replacement), /not been proven orphaned/);
+  chain.earlierBlock = replacementBlock;
+  store.db.prepare("UPDATE pending_launches SET plan_id=? WHERE hash=?").run(replacement, hash);
+  await assert.rejects(service.register(replacement), /another registration/);
+  assert.equal(store.token(token)?.transactionHash, hash);
+  assert.equal(store.launchAnchor(hash)?.status, "confirmed");
+  store.db.prepare("UPDATE pending_launches SET plan_id=? WHERE hash=?").run(plan.id, hash);
+  await service.register(replacement);
+  assert.equal(store.token(token)?.blockNumber, "11");
+});
+
+test("a stale same-height receipt cannot evict a launch on the current chain", async t => {
+  const { chain, service, store } = await replacementFixture(t);
+  const read = store.token.bind(store);
+  t.mock.method(store, "token", (address: string) => {
+    // B was verified before reading the incumbent. A is canonical again.
+    chain.canonical = hash;
+    chain.earlierBlock = blockHash;
+    return read(address);
+  });
+  await assert.rejects(service.register(replacement), /not been proven orphaned/);
+  assert.equal(store.token(token)?.transactionHash, hash);
+  assert.equal(store.launchAnchor(hash)?.status, "confirmed");
+  assert.equal(store.launchAnchor(replacement)?.status, "replaced");
+});
+
+test("inconsistent finality cannot remove or finalize a launch", async t => {
+  const { chain, service, store } = await replacementFixture(t);
+  chain.earlierBlock = blockHash;
+  chain.finalized = 10n;
+  await service.reconcile();
+  assert.equal(store.launchAnchor(hash)?.finalized, false);
+  chain.earlierBlock = replacementBlock;
+  chain.finalHash = blockHash;
+  store.deferLaunch(hash, 0);
+  await service.reconcile();
+  assert.equal(store.token(token)?.transactionHash, hash);
+  chain.finalized = 12n;
+  store.deferLaunch(hash, 0);
+  await service.reconcile();
+  assert.equal(store.token(token)?.transactionHash, hash);
+});
+
+test("an interrupted replacement leaves both candidates retryable, and a stale worker cannot remove the new token", async t => {
+  const { service, store, plan } = await replacementFixture(t);
+  const oldToken = store.token(token)!;
+  const save = store.saveToken.bind(store);
+  store.saveToken = record => { save(record); throw new Error("write unavailable"); };
+  await assert.rejects(service.register(replacement), /write unavailable/);
+  assert.equal(store.token(token), null);
+  assert.deepEqual(new Set(store.pendingLaunches().map(row => row.hash)), new Set([hash,replacement]));
+  store.saveToken = () => {};
+  await assert.rejects(service.register(replacement), /catalog/);
+  assert.equal(store.launchAnchor(replacement)?.status, "pending");
+  store.saveToken = save;
+  await service.register(replacement);
+  assert.throws(() => store.launchStatus(hash, "pending", blockHash), /changed/);
+  assert.throws(() => store.launchStatus(hash, "confirmed", blockHash, {planId:plan.id, token:oldToken}), /catalog/);
+  assert.equal(store.token(token)?.transactionHash, replacement);
+});
+
+test("Supabase scopes orphan resets, reads cold anchors and fences finalization by the checked block", async () => {
+  const store = new SupabaseStore("https://fixture.supabase.co","fixture-only","verify-launch");
+  const calls: unknown[] = [];
+  store.request = async <T>(path: string, method = "GET", body?: unknown) => {
+    calls.push([path,method,body]);
+    return (method === "GET" ? [{ plan_id: "p", status: "replaced", block_hash: blockHash, finalized: false }] : undefined) as T;
+  };
+  assert.deepEqual(await store.launchAnchor(hash), { planId: "p", status: "replaced", blockHash, finalized: false });
+  await store.launchStatus(hash, "pending", blockHash);
+  await store.finalizeLaunch(replacement, replacementBlock);
+  assert.deepEqual(calls, [
+    [`musegod_pending_launches?scope=eq.verify-launch&hash=eq.${hash}&select=plan_id,status,block_hash,finalized&limit=1`, "GET", undefined],
+    ["rpc/musegod_mark_launch","POST",{p_scope:"verify-launch",p_hash:hash,p_status:"pending",p_block_hash:blockHash,p_registration:null}],
+    [`musegod_pending_launches?scope=eq.verify-launch&hash=eq.${replacement}&status=eq.confirmed&block_hash=eq.${replacementBlock}`, "PATCH", { finalized: true }],
+  ]);
+});
+
 test("broadcast retired-price plans recover original metadata after expiry while unsigned plans cannot validate", async (context) => {
   const current = fixture(), unsigned = historicalFixture(), old = historicalFixture(Date.now() - 86_400_000);
   const directory = mkdtempSync(join(tmpdir(), "legacy-price-recovery-test-")), store = new Store(directory, 31337);
@@ -634,7 +787,12 @@ test("unconfirmed or orphaned reverted receipts remain pending and can recover a
     const service = Object.assign(Object.create(LaunchpadService.prototype), { launchManifest: () => ({ ...ENGINE_MANIFEST, engineLaunchCutover: undefined }) }, { store, assertNetwork: async () => {},
       client: { getTransactionReceipt: async () => ({ ...receipt, status }), getBlockNumber: async () => head,
         getBlock: async () => ({ hash: canonical }) },
-      register: async () => { recovered = true; store.launchStatus(hash, "confirmed", blockHash); } }) as LaunchpadService;
+      register: async () => {
+        store.launchStatus(hash, "confirmed", blockHash, {
+          planId: plan.id, token: syntheticToken({ address: token, transactionHash: hash, blockHash }),
+        });
+        recovered = true;
+      } }) as LaunchpadService;
     await service.reconcile(); assert.equal(store.pendingLaunches(Date.now() + 500_000)[0].status, "pending");
     head = 11n; canonical = `0x${"cc".repeat(32)}`;
     await service.reconcile(); assert.equal(store.pendingLaunches(Date.now() + 500_000)[0].status, "pending");

@@ -500,14 +500,19 @@ app.post(
         // Keep the cross-chain slot while the SDK runs, including after a client disconnect.
         // A crashed runtime's lease expires after four minutes; a live long preview renews it.
         const renewal=setInterval(()=>{
-          if(renewalWork)return;
+          if(renewalWork || leaseLost)return;
           renewalWork=Promise.resolve().then(()=>service.store.reservePrepareSlot(owner)).then(held=>{if(!held)leaseLost=true;}).catch(()=>{leaseLost=true;}).finally(()=>{renewalWork=undefined;});
         },60_000);
+        let plan;
         try {
-          const plan=await service.prepare(req.body.draft,req.body.creator,req.body.expectedCurvePolicy,req.body.firstBuy,req.body.options,checkedConfig);
-          if(leaseLost)throw new BudgetUnavailable(2);
-          return plan;
-        } finally {clearInterval(renewal);await renewalWork;await service.store.releasePrepareSlot(owner);}
+          plan=await service.prepare(req.body.draft,req.body.creator,req.body.expectedCurvePolicy,req.body.firstBuy,req.body.options,checkedConfig);
+        } finally {
+          clearInterval(renewal);
+          await renewalWork;
+          await service.store.releasePrepareSlot(owner);
+        }
+        if(leaseLost)throw new BudgetUnavailable(2);
+        return plan;
       });
     },requestId ? `${requestId}:${key}` : undefined);
     res.json({...plan,serverTime:Date.now()});

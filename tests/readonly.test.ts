@@ -1,3 +1,4 @@
+import { transactionStorage } from "./transaction-storage";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -406,13 +407,7 @@ test("transaction records preserve pending entries, chain separation and replace
     ),
     savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const values = new Map<string, string>();
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    value: {
-      getItem: (k: string) => values.get(k) ?? null,
-      setItem: (k: string, v: string) => values.set(k, v),
-    },
-  });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: transactionStorage(values) });
   Object.defineProperty(globalThis, "window", {
     configurable: true,
     value: new EventTarget(),
@@ -438,6 +433,8 @@ test("transaction records preserve pending entries, chain separation and replace
         status: "success",
         at: i + 2,
       });
+    assert.equal(values.size, 201, "expired settled records must be removed from storage");
+    assert.equal(transactions()[1].at, 22, "the newest 200 settled records remain");
     assert.equal(transactions().length, 201, "200 settled rows cannot evict an unresolved launch");
     assert.equal(
       transactions().find((t) => t.hash === hash)?.status,
@@ -456,6 +453,7 @@ test("transaction records preserve pending entries, chain separation and replace
     for (let i = 220; i < 440; i++) saveTransaction({
       hash: `0x${i.toString(16).padStart(64, "0")}`, chainId: 8453, account, action: "swap", status: "success", at: i + 2,
     });
+    assert.equal(values.size, 201);
     assert.equal(transactions().find((t) => t.hash === hash)?.registered, undefined,
       "an on-chain success awaiting registration survives unrelated completed transactions");
     assert.equal(transactions().filter((t) => t.chainId === 31337).length, 1);

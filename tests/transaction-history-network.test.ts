@@ -1,10 +1,11 @@
+import { transactionStorage } from "./transaction-storage";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, erc20Abi, type Hash } from "viem";
 import { bundlerAbi } from "@whetstone-research/doppler-sdk/evm";
 import { checkHistoryTransaction } from "../src/components/TransactionHistory";
 import type { Transaction } from "../src/lib/transactions";
-import { isUnresolvedFirstBuyClaim, saveTransaction, transactions, updateTransaction } from "../src/lib/transactions";
+import { assertTransactionStorage, isUnresolvedFirstBuyClaim, saveTransaction, transactions, updateTransaction } from "../src/lib/transactions";
 import { ROBINHOOD_BUNDLER } from "../src/lib/config";
 import type { FirstBuyPaymentQuote, FirstBuyPaymentVerification } from "../src/lib/first-buy-payment";
 import type { chainApi } from "../src/lib/api";
@@ -181,13 +182,49 @@ test("a replaced claim cannot clear pending proof using a different sender, nonc
   assert.deepEqual(updates, []);
 });
 
+test("interleaved tabs preserve independent pending broadcasts and storage checks never rewrite history", (t) => {
+  const values = new Map<string, string>();
+  const storage = transactionStorage(values);
+  for (const [key, value] of [["localStorage", storage], ["window", new EventTarget()]] as const) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+  }
+  const a = row(4663, 4663);
+  const b = { ...a, hash: replacementHash, at: 2 };
+  const write = storage.setItem;
+  storage.setItem = (key, value) => {
+    // Tab B prepared its write. Tab A completes a different broadcast first.
+    storage.setItem = write;
+    saveTransaction(a);
+    assert.deepEqual(transactions(), [a]);
+    write(key, value);
+  };
+  saveTransaction(b);
+  assert.deepEqual(transactions(), [a, b]);
+  assert.equal(values.size, 2);
+  const saved = new Map(values);
+  storage.setItem = (key, value) => {
+    assert(!saved.has(key), "signing preflight must not write any transaction");
+    write(key, value);
+  };
+  assertTransactionStorage();
+  assert.deepEqual(values, saved);
+  storage.setItem = write;
+  updateTransaction(a.hash, a.chainId, { status: "success" });
+  assert.deepEqual(transactions(), [{ ...a, status: "success" }, b]);
+  storage.setItem = () => { throw new Error("storage unavailable"); };
+  assert.throws(assertTransactionStorage, /storage unavailable/);
+});
+
 test("an old RPC lookup cannot overwrite a newer wallet replacement or confirmed claim", async () => {
   const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
   const values = new Map<string, string>();
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
-    getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value),
-  } });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: transactionStorage(values) });
   Object.defineProperty(globalThis, "window", { configurable: true, value: new EventTarget() });
   try {
     for (const newer of [{ status: "cancelled" as const, replacement: replacementHash },

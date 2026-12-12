@@ -148,15 +148,11 @@ export function nftModeRuntime(value: unknown): NftModeRuntime {
   return { enabled: mode.enabled, vaultFactory: mode.vaultFactory as string | null };
 }
 
-/** Returns the Robinhood runtime's NFT mode (the scoped `/api/chains/4663/config`, or the legacy `/api/config` for an older rollback). */
-export async function checkRuntime(origin: string, config: Pick<WranglerConfig, "vars">, requireLaunchPolicy = true,
+export async function checkRuntime(origin: string, config: Pick<WranglerConfig, "vars">,
   nftManifest: NftVaultManifest = NFT_VAULT_MANIFEST): Promise<{ nftMode: NftModeRuntime }> {
   let robinhoodNftMode: NftModeRuntime = { enabled: false, vaultFactory: null };
   const headers = { "Cache-Control": "no-cache" };
-  // Keep the legacy Robinhood ingress checked. Older rollback versions do not
-  // have scoped APIs, so only candidates must also pass both deployment scopes.
-  const targets: (8453 | 4663 | null)[] = requireLaunchPolicy ? [null, 4663, 8453] : [null];
-  for (const target of targets) {
+  for (const target of [null, 4663, 8453] as const) {
     const chainId = target ?? 4663, prefix = target ? `/api/chains/${target}` : "/api";
     const readyPath = target ? `${prefix}/readyz` : "/readyz";
     const ready = await (await request(`${origin}${readyPath}`, { headers })).json() as { status: string; chainId: number; writesEnabled: boolean };
@@ -174,7 +170,7 @@ export async function checkRuntime(origin: string, config: Pick<WranglerConfig, 
       runtime.deploymentChainId !== chainId || runtime.writesEnabled !== writesEnabled ||
       runtime.treasury?.toLowerCase() !== treasury?.toLowerCase())
       throw new Error(`Readiness/runtime configuration check failed for ${origin} (${chainId})`);
-    assertLaunchRuntime(runtime, config.vars, requireLaunchPolicy, chainId);
+    assertLaunchRuntime(runtime, config.vars, chainId);
     if(controlled) {
       const engine=(chainId===4663 ? config.vars.FEE_ENGINE_ADDRESS : config.vars.BASE_FEE_COLLECTOR_ADDRESS) || null;
       const policy = engine ? chainId === 8453 ? BASE_AUTOMATION_FEE_POLICY : ENGINE_FEE_POLICY : FEE_POLICY;
@@ -196,11 +192,9 @@ export async function checkRuntime(origin: string, config: Pick<WranglerConfig, 
   return { nftMode: robinhoodNftMode };
 }
 
-/** `nftListing` (the runtime's NFT mode is enabled) adds the public NFT-coin listing; a disabled or pre-NFT runtime is checked as before. */
-export async function checkFunctionalSmoke(origin: string, collectorRecovery = true, aggregateSummary = true, expectedBaseAssetCount:number = ADMITTED_BASE_ASSET_COUNT, nftListing = false) {
-  if(collectorRecovery&&(!Number.isSafeInteger(expectedBaseAssetCount)||expectedBaseAssetCount<=0))throw new Error("Functional smoke: Base pairing identity count is unavailable");
+export async function checkFunctionalSmoke(origin: string, nftListing = false) {
   const results = [];
-  for (const chainId of collectorRecovery ? [8453, 4663] as const : [4663] as const) {
+  for (const chainId of [8453, 4663] as const) {
   const prefix=`/api/chains/${chainId}`, headers={"Cache-Control":"no-cache"};
   const prices=await (await request(`${origin}${prefix}/first-buy/prices`,{headers})).json() as {assets?:{priceUsd:string|null}[]};
   if(!Array.isArray(prices.assets) || prices.assets.length<2 || prices.assets.some(asset=>asset.priceUsd!==null &&
@@ -210,14 +204,12 @@ export async function checkFunctionalSmoke(origin: string, collectorRecovery = t
   if(unknownReferences)console.log(`Functional smoke: auxiliary price references degraded (${unknownReferences}/${prices.assets.length})`);
   const stocks=await (await request(`${origin}${prefix}/stocks`,{headers})).json() as {verified?:boolean;address?:string}[];
   if(!Array.isArray(stocks) || !stocks.length || !stocks.some(stock=>stock.verified===true))throw new Error("Functional smoke: no verified paired assets");
-  if (chainId === 8453 && stocks.length !== expectedBaseAssetCount) throw new Error(`Functional smoke: Base pairing identity count differs from the admitted ${expectedBaseAssetCount} assets`);
-  if (collectorRecovery) {
-    const engine = await (await request(`${origin}${prefix}/buyback/engine`, {headers})).json() as {kind?:string;destinationChainId?:number};
-    if (chainId === 8453 && (engine.kind !== "base_splits_native" || engine.destinationChainId !== 4663)) throw new Error("Functional smoke: Base fee status is not chain scoped");
-    if (chainId === 4663 && aggregateSummary) {
-      const summary = await (await request(`${origin}${prefix}/buyback/summary`, {headers})).json() as {chainId?:number;scope?:string;available?:boolean;vaultMuseToDead?:string|null;deadTotalMuse?:string|null};
-      if (summary.chainId !== 4663 || summary.scope !== "shared_robinhood" || typeof summary.available !== "boolean" || summary.available && (typeof summary.vaultMuseToDead !== "string" || typeof summary.deadTotalMuse !== "string")) throw new Error("Functional smoke: malformed aggregate buyback counters");
-    }
+  if (chainId === 8453 && stocks.length !== ADMITTED_BASE_ASSET_COUNT) throw new Error(`Functional smoke: Base pairing identity count differs from the admitted ${ADMITTED_BASE_ASSET_COUNT} assets`);
+  const engine = await (await request(`${origin}${prefix}/buyback/engine`, {headers})).json() as {kind?:string;destinationChainId?:number};
+  if (chainId === 8453 && (engine.kind !== "base_splits_native" || engine.destinationChainId !== 4663)) throw new Error("Functional smoke: Base fee status is not chain scoped");
+  if (chainId === 4663) {
+    const summary = await (await request(`${origin}${prefix}/buyback/summary`, {headers})).json() as {chainId?:number;scope?:string;available?:boolean;vaultMuseToDead?:string|null;deadTotalMuse?:string|null};
+    if (summary.chainId !== 4663 || summary.scope !== "shared_robinhood" || typeof summary.available !== "boolean" || summary.available && (typeof summary.vaultMuseToDead !== "string" || typeof summary.deadTotalMuse !== "string")) throw new Error("Functional smoke: malformed aggregate buyback counters");
   }
   const tokens=await (await request(`${origin}${prefix}/tokens?limit=1`,{headers})).json() as any;
   const first=(Array.isArray(tokens)?tokens:tokens.items)?.[0];
@@ -244,22 +236,6 @@ export function supportsBaseRecovery(source: string): boolean {
   const marker = source.match(/^export const BASE_RECOVERY_PROTOCOL = (\d+);?\s*$/m);
   const policy = source.match(/^export const BASE_NATIVE_DESTINATION_POLICY = ["']([^"']+)["'];?\s*$/m);
   return !!marker && Number(marker[1]) === BASE_RECOVERY_PROTOCOL && policy?.[1] === BASE_NATIVE_DESTINATION_POLICY;
-}
-/** Read from the rollback target's immutable source commit, never inferred from a failing HTTP request. */
-export function supportsBuybackSummary(source: string): boolean {
-  return /^app\.get\(["']\/api\/buyback\/summary["']\s*,/m.test(source);
-}
-/** Only the locked rollback commit's asset list defines its expected count. */
-export function baseAssetCountFromSource(source: string): number {
-  const invalid=()=>new Error("Cannot inspect the locked rollback target's Base asset list");
-  let stocks:unknown;
-  try {stocks=JSON.parse(source);}catch{throw invalid();}
-  if(!Array.isArray(stocks)||!stocks.length||stocks.some(stock=>!stock||typeof stock!=="object"||Array.isArray(stock)||
-    !["ticker","symbol","name"].every(key=>typeof stock[key]==="string"&&stock[key].trim())||
-    typeof stock.address!=="string"||!/^0x[\da-f]{40}$/i.test(stock.address)||/^0x0{40}$/i.test(stock.address)||
-    !Number.isInteger(stock.decimals)||stock.decimals<0||stock.decimals>255)||
-    new Set(stocks.map(stock=>stock.address.toLowerCase())).size!==stocks.length)throw invalid();
-  return stocks.length;
 }
 /** The rollback target's NFT-mode marker, read from its immutable src/lib/nft-mode.ts. A target without the file or the marker predates
  * NFT mode, which then counts as disabled there. */
@@ -350,15 +326,6 @@ async function main() {
     const file = await github<{encoding:string;content:string}>(`contents/src/lib/nft-mode.ts?ref=${previousCommit}`);
     previousNftMode = file.encoding === "base64" && supportsNftMode(Buffer.from(file.content, "base64").toString("utf8"));
   } catch { /* A pre-NFT rollback target has no src/lib/nft-mode.ts; NFT mode counts as disabled there. */ }
-  const previousApp = await github<{encoding:string;content:string}>(`contents/server/app.ts?ref=${previousCommit}`);
-  if (previousApp.encoding !== "base64") throw new Error("Cannot inspect the locked rollback target's API capabilities");
-  const previousSummaryProtocol = supportsBuybackSummary(Buffer.from(previousApp.content,"base64").toString("utf8"));
-  let previousBaseAssetCount:number|undefined;
-  if(previousRecoveryProtocol){
-    const previousStocks=await github<{encoding:string;content:string}>(`contents/src/lib/stocks.json?ref=${previousCommit}`);
-    if(previousStocks.encoding!=="base64"||typeof previousStocks.content!=="string")throw new Error("Cannot inspect the locked rollback target's Base asset list");
-    previousBaseAssetCount=baseAssetCountFromSource(Buffer.from(previousStocks.content,"base64").toString("utf8"));
-  }
   const candidateCollectorManifest = baseCollectorDeployment as unknown as BaseCollectorManifest;
   assertSecurityTransition(previousConfig.vars,config.vars,previousSource.vars);
   const rollbackInput = { previousVars: previousConfig.vars, candidateVars: config.vars, previousManifest: previousCollectorManifest,
@@ -389,7 +356,7 @@ async function main() {
       throw new Error("Frozen release attachment changed");
   };
   const activate = async (version: string) => {
-    wrangler(["versions", "deploy", `${version}@100`, "--durable-objects-code-update-mode", "immediate", "--yes", "--message", `${version === previousVersion ? "Rollback" : "Publish"} ${buildId}`]);
+    wrangler(["versions", "deploy", `${version}@100`, "--durable-objects-code-update-mode", "immediate", "--yes", "--message", `Publish ${buildId}`]);
   };
   try {
     const outcome = await publishCandidate({
@@ -468,24 +435,18 @@ async function main() {
           execFileSync("npm", ["run", "verify:deployment", "--", "--release", buildId, "--origin", origin], { stdio: "inherit", timeout: 240_000 });
           const { nftMode } = await checkRuntime(origin, config);
           describe(`NFT mode on ${origin}: ${nftMode.enabled ? `enabled, vault factory ${nftMode.vaultFactory}` : "disabled"}`);
-          await checkFunctionalSmoke(origin, true, true, ADMITTED_BASE_ASSET_COUNT, nftMode.enabled);
+          await checkFunctionalSmoke(origin, nftMode.enabled);
         },
       }),
       rollbackAllowed: async () => await rollbackBlockReason(rollbackInput) === null,
-      verifyRollback: async (previous) => verifyProductionCandidate(previous, {
-        activeVersion,assertFrozen,describe,wait:waitForPropagation,
-        verifyOrigin: async(origin)=>{
-          const response=await request(`${origin}/`,{headers:{"Cache-Control":"no-cache"}});
-          if(response.headers.get("X-Worker-Version")!==previous)throw new Error(`Rollback activated; edge propagation pending: ${origin}`);
-          const { nftMode } = await checkRuntime(origin,previousConfig);
-          await checkFunctionalSmoke(origin, previousRecoveryProtocol, previousSummaryProtocol, previousBaseAssetCount, nftMode.enabled);
-          describe(`Rollback origin checked: ${origin}; Worker ${previous}`);
-        },
-      }),
     });
     describe(outcome === "success" ? `Verified production deployment: ${buildId}` : `Skipped ${buildId}: master advanced; candidate was not activated`);
   } catch (error) {
-    if (error instanceof ReleaseFailure) describe(`Release failure: rollback=${error.rollback}; previous=${previousVersion}; inspect the Deployment status and run logs`);
+    if (error instanceof ReleaseFailure) {
+      describe(`Release failed. Rollback status ${error.rollback}. Previous Worker ${previousVersion}.`);
+      if (error.rollback === "manual_required" || error.rollback === "inspection_failed")
+        describe("The candidate may still serve traffic. Check the active deployment and signing controls before a manual rollback. See README.md.");
+    }
     throw error;
   } finally {
     rmSync(directory, { recursive: true, force: true });

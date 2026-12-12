@@ -382,6 +382,26 @@ test("the service cache keeps the newest profile when a save or a read finishes 
   releaseOlder(); await older;
   assert.deepEqual(await service.tokenProfile(coin.address), newer, "the older save's late answer does not replace the newer one");
 
+  // A later commit lost its reply. The delayed successful reply cannot refill the cleared cache.
+  let committed!: () => void;
+  const firstWritten = new Promise<void>(resolve => { committed = resolve; });
+  const waitForNewer = new Promise<void>(resolve => { releaseOlder = resolve; });
+  store.saveProfileSnapshot = async (key: string, data: unknown, issuedAt: number) => {
+    const wrote = write(key, data, issuedAt);
+    if (issuedAt === now + 4) throw new Error("lost after commit");
+    committed();
+    await waitForNewer;
+    return wrote;
+  };
+  const delayed = service.saveTokenProfile(coin.address, await signed(owner, links, now + 3));
+  await Promise.race([firstWritten, delayed]);
+  await assert.rejects(service.saveTokenProfile(coin.address, await signed(owner, EMPTY_PROFILE_LINKS, now + 4)), /lost after commit/);
+  releaseOlder();
+  await delayed;
+  const latest = await readTokenProfile(service.store, coin.address);
+  assert.equal(latest?.issuedAt, now + 4);
+  assert.deepEqual(await service.tokenProfile(coin.address), latest);
+
   // A read that began before a save and answers after it.
   const fresh = coin.address.replace(/1$/, "2") as Address;
   await service.store.saveToken({ ...coin, address: fresh, transactionHash: `0x${"c".repeat(64)}`, poolId: `0x${"d".repeat(64)}` });

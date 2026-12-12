@@ -112,6 +112,9 @@ async function casePage(mode, viewport = { width: 1440, height: 1000 }) {
   if (mode === 'delayed_config') await context.route(delayedImage, route => route.fulfill({ contentType: 'image/png',
     body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jS1sAAAAASUVORK5CYII=', 'base64') }));
   await context.addInitScript(({ creator, treasury, mode, walletSend }) => {
+    const prefix = 'musegod.transactions.v2.31337.4663.';
+    window.__seedTransaction = row => localStorage.setItem(prefix + row.hash, JSON.stringify(row));
+    window.__transactionRows = () => Object.keys(localStorage).filter(key => key.startsWith(prefix)).map(key => JSON.parse(localStorage.getItem(key)));
     const listeners = new Map();
     let selectedAccount = creator, selectedChain = '0x7a69';
     const provider = { __emit(name, value) { if (name === 'accountsChanged') selectedAccount = value[0] || creator;
@@ -440,8 +443,8 @@ async function tokenLookup(page, state) {
   const tradeQuotes = [];
   page.on('request', request => { if (request.method() === 'POST' && /\/quote$/.test(new URL(request.url()).pathname)) tradeQuotes.push(request.url()); });
   if (state.mode === 'token_detail_unregistered_backup')
-    await page.evaluate(({ token, creator }) => localStorage.setItem('musegod.transactions.v1', JSON.stringify([{ hash:'0x'+'ab'.repeat(32),
-      chainId:31337, deploymentChainId:4663, account:creator, action:'launch', status:'success', at:Date.now(), tokenAddress:token, intentId:'browser-sent-intent' }])), { token, creator });
+    await page.evaluate(({ token, creator }) => window.__seedTransaction({ hash:'0x'+'ab'.repeat(32),
+      chainId:31337, deploymentChainId:4663, account:creator, action:'launch', status:'success', at:Date.now(), tokenAddress:token, intentId:'browser-sent-intent' }), { token, creator });
   await page.goto(`${origin}/token/robinhood/${token}`);
   await waitForFixture(() => state.detailRequested, 'single token detail request');
   assert.equal(await page.getByText('Token not found',{exact:true}).count(),0,
@@ -481,8 +484,8 @@ async function historyTrackBackoff(page, state) {
   // server answers its queueing request with Retry-After: 60.
   state.trackedHash = '0x' + 'ab'.repeat(32);
   await page.evaluate(({ hash, creator, planId }) => {
-    localStorage.setItem('musegod.transactions.v1', JSON.stringify([{ hash, chainId:31337, deploymentChainId:4663, account:creator,
-      action:'launch', status:'pending', at:Date.now(), planId }]));
+    window.__seedTransaction({ hash, chainId:31337, deploymentChainId:4663, account:creator,
+      action:'launch', status:'pending', at:Date.now(), planId });
     window.dispatchEvent(new Event('musegod:transactions'));
   }, { hash: state.trackedHash, creator, planId: state.plan.id });
   await page.clock.runFor(15_000);
@@ -530,7 +533,7 @@ async function confirmAndRefuse(page, state) {
 async function assertLateHashSaved(page, marker, sent, action) {
   await page.waitForFunction(({ key, intentId, hash, action }) => {
     const marker = JSON.parse(localStorage.getItem(key) || 'null');
-    const history = JSON.parse(localStorage.getItem('musegod.transactions.v1') || '[]');
+    const history = window.__transactionRows();
     return marker?.hash === hash && history.some(row => row.hash === hash && row.intentId === intentId && row.action === action && row.status === 'success');
   }, { key: marker.key, intentId: marker.intentId, hash: sent.hash, action });
 }
@@ -680,7 +683,7 @@ async function timeoutCase(page, state) {
     state.unresolvedRequests.get(state.sends[1].hash)({});
     await assertLateHashSaved(page, newer, state.sends[1], 'approval');
     assert.equal(await page.evaluate(key => localStorage.getItem(key), marker.key), null);
-    const history = await page.evaluate(() => JSON.parse(localStorage.getItem('musegod.transactions.v1') || '[]'));
+    const history = await page.evaluate(() => window.__transactionRows());
     assert(!history.some(row => row.hash === old.hash), 'A rejected request has no returned hash to record');
     state.lateRejectionIsolated = true;
   } else {
@@ -1933,11 +1936,11 @@ try {
       await page.waitForFunction(() => {
         const key = Object.keys(localStorage).find(key => key.startsWith('musegod.launch.submission.') && localStorage.getItem(key));
         const hash = key && JSON.parse(localStorage.getItem(key) || 'null')?.hash;
-        return !!hash && (JSON.parse(localStorage.getItem('musegod.transactions.v1') || '[]')).some(row => row.hash === hash);
+        return !!hash && window.__transactionRows().some(row => row.hash === hash);
       });
       const marker=await page.evaluate(() => {
         const key=Object.keys(localStorage).find(key=>key.startsWith('musegod.launch.submission.') && localStorage.getItem(key));
-        return { key,value:JSON.parse(localStorage.getItem(key)),history:JSON.parse(localStorage.getItem('musegod.transactions.v1')) };
+        return { key,value:JSON.parse(localStorage.getItem(key)),history:window.__transactionRows() };
       });
       assert.equal(marker.value.kind,'approval'); assert.equal(marker.value.hash,state.sends[0].hash);
       assert(marker.history.some(row=>row.hash===marker.value.hash && row.action==='approval' && row.intentId===marker.value.intentId));
@@ -1995,7 +1998,7 @@ try {
       await page.getByText('Approval confirmed. Your draft is saved; continue when you are ready.',{exact:true}).waitFor();
       assert.equal(await page.evaluate(key=>localStorage.getItem(key),marker.key),null);
       assert.equal(await page.getByLabel('Token name',{exact:true}).inputValue(),'Browser approval_unknown');
-      const history=await page.evaluate(()=>JSON.parse(localStorage.getItem('musegod.transactions.v1')));
+      const history=await page.evaluate(()=>window.__transactionRows());
       assert(history.some(row=>row.hash===state.sends[0].hash && row.action==='approval' && row.intentId===marker.value.intentId && row.status==='success'));
       assert.equal(state.sends.length,2,'Recovery only clears the proven marker and must not replay an approval or launch');
     }
